@@ -3,16 +3,15 @@ import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import 'dotenv/config';
 import express from 'express';
+import { createClient } from '@libsql/client';
 import { Server } from 'socket.io';
 import tmi from 'tmi.js';
 import { games } from './public/games/registry.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
-const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
 const SETTINGS_ENCRYPTION_KEY = process.env.SETTINGS_ENCRYPTION_KEY;
 const TICK_MS = 50;
@@ -29,11 +28,14 @@ function shuffleGames() {
   return queue;
 }
 
-mkdirSync(DATA_DIR, { recursive: true });
-const database = new DatabaseSync(path.join(DATA_DIR, 'neon-arena.sqlite'));
-database.exec(`
-  PRAGMA journal_mode = WAL;
-  CREATE TABLE IF NOT EXISTS players (
+if (!process.env.TURSO_DATABASE_URL) mkdirSync('./data', { recursive: true });
+const client = createClient({
+  url: process.env.TURSO_DATABASE_URL || 'file:./data/arena.db',
+  authToken: process.env.TURSO_AUTH_TOKEN
+});
+
+for (const statement of [
+  `CREATE TABLE IF NOT EXISTS players (
     id TEXT PRIMARY KEY,
     session_hash TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL,
@@ -45,25 +47,34 @@ database.exec(`
     matches INTEGER NOT NULL DEFAULT 0,
     points INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-  CREATE TABLE IF NOT EXISTS player_games (
+  )`,
+  `CREATE TABLE IF NOT EXISTS player_games (
     player_id TEXT NOT NULL REFERENCES players(id),
     game_id TEXT NOT NULL,
     wins INTEGER NOT NULL DEFAULT 0,
     points INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (player_id, game_id)
-  );
-  CREATE TABLE IF NOT EXISTS app_settings (
+  )`,
+  `CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-  );
-`);
+  )`
+]) {
+  await client.execute(statement);
+}
 
-const settingGet = database.prepare('SELECT value FROM app_settings WHERE key = ?');
-const settingSet = database.prepare(`
-  INSERT INTO app_settings(key, value) VALUES(?, ?)
-  ON CONFLICT(key) DO UPDATE SET value = excluded.value
-`);
+async function settingGet(key) {
+  const result = await client.execute({ sql: 'SELECT value FROM app_settings WHERE key = ?', args: [key] });
+  return result.rows[0]?.value;
+}
+
+async function settingSet(key, value) {
+  await client.execute({
+    sql: `INSERT INTO app_settings(key, value) VALUES(?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    args: [key, value]
+  });
+}
 
 function encryptSecret(value) {
   if (!SETTINGS_ENCRYPTION_KEY) throw new Error('SETTINGS_ENCRYPTION_KEY fehlt auf dem Server.');
@@ -83,9 +94,9 @@ function decryptSecret(value) {
   return Buffer.concat([decipher.update(Buffer.from(payload.data, 'base64')), decipher.final()]).toString('utf8');
 }
 
-function loadTwitchSettings() {
-  const savedChannel = settingGet.get('twitch_channel')?.value ?? '';
-  const savedOAuth = settingGet.get('twitch_oauth')?.value ?? '';
+async function loadTwitchSettings() {
+  const savedChannel = await settingGet('twitch_channel') ?? '';
+  const savedOAuth = await settingGet('twitch_oauth') ?? '';
   let oauth = '';
   if (savedOAuth) {
     try {
@@ -100,12 +111,39 @@ function loadTwitchSettings() {
   };
 }
 
-let twitchSettings = loadTwitchSettings();
-const profileBySession = database.prepare('SELECT * FROM players WHERE session_hash = ?');
-const profileByName = database.prepare('SELECT id FROM players WHERE name_key = ?');
-const profileCreate = database.prepare('INSERT INTO players(id, session_hash, name, name_key, avatar) VALUES(?, ?, ?, ?, ?)');
-const profileUpdate = database.prepare('UPDATE players SET name = ?, name_key = ?, avatar = ? WHERE id = ?');
-const profileStats = database.prepare('SELECT id, name, avatar, elo, wins, losses, matches, points FROM players WHERE id = ?');
+let twitchSettings = await loadTwitchSettings();
+
+async function profileBySession(hash) {
+  const result = await client.execute({ sql: 'SELECT * FROM players WHERE session_hash = ?', args: [hash] });
+  return result.rows[0] ?? null;
+}
+
+async function profileByName(nameKey) {
+  const result = await client.execute({ sql: 'SELECT id FROM players WHERE name_key = ?', args: [nameKey] });
+  return result.rows[0] ?? null;
+}
+
+async function profileCreate(id, hash, name, nameKey, avatar) {
+  await client.execute({
+    sql: 'INSERT INTO players(id, session_hash, name, name_key, avatar) VALUES(?, ?, ?, ?, ?)',
+    args: [id, hash, name, nameKey, avatar]
+  });
+}
+
+async function profileUpdate(name, nameKey, avatar, id) {
+  await client.execute({
+    sql: 'UPDATE players SET name = ?, name_key = ?, avatar = ? WHERE id = ?',
+    args: [name, nameKey, avatar, id]
+  });
+}
+
+async function profileStats(id) {
+  const result = await client.execute({
+    sql: 'SELECT id, name, avatar, elo, wins, losses, matches, points FROM players WHERE id = ?',
+    args: [id]
+  });
+  return result.rows[0] ?? null;
+}
 
 function sessionHash(token) {
   return createHash('sha256').update(token).digest('hex');
@@ -121,7 +159,7 @@ function playerBadge(elo) {
 
 function publicPlayer(player) {
   if (player.isBot) return { name: player.name, avatar: player.avatar, isBot: true, elo: 1_000, wins: 0, matches: 0, points: 0, badge: 'NEON BOT' };
-  const stats = profileStats.get(player.userId);
+  const stats = player.stats;
   return {
     name: player.name,
     avatar: player.avatar,
@@ -148,8 +186,13 @@ app.use(express.static(path.join(ROOT, 'public'), {
   etag: true
 }));
 app.get('/healthz', (_req, res) => res.json({ ok: true, service: 'neon-arena' }));
-app.get('/api/public-settings', (_req, res) => {
-  res.json({ music: JSON.parse(settingGet.get('youtube_music')?.value ?? '[]') });
+app.get('/api/public-settings', async (_req, res) => {
+  try {
+    res.json({ music: JSON.parse(await settingGet('youtube_music') ?? '[]') });
+  } catch (error) {
+    console.error('Public settings could not be loaded:', error.message);
+    res.status(503).json({ error: 'Einstellungen sind derzeit nicht verfügbar.' });
+  }
 });
 
 function constantTimeAdminCheck(token) {
@@ -172,13 +215,18 @@ function youtubeVideoId(value) {
   return null;
 }
 
-app.get('/api/admin/settings', (req, res) => {
+app.get('/api/admin/settings', async (req, res) => {
   if (!constantTimeAdminCheck(req.get('x-admin-token'))) return res.status(401).json({ error: 'Admin-Token ungültig.' });
-  res.json({
-    channel: twitchSettings.channel,
-    oauthConfigured: Boolean(twitchSettings.oauth),
-    music: JSON.parse(settingGet.get('youtube_music')?.value ?? '[]')
-  });
+  try {
+    res.json({
+      channel: twitchSettings.channel,
+      oauthConfigured: Boolean(twitchSettings.oauth),
+      music: JSON.parse(await settingGet('youtube_music') ?? '[]')
+    });
+  } catch (error) {
+    console.error('Admin settings could not be loaded:', error.message);
+    res.status(503).json({ error: 'Einstellungen sind derzeit nicht verfügbar.' });
+  }
 });
 
 app.put('/api/admin/settings', async (req, res) => {
@@ -194,10 +242,11 @@ app.put('/api/admin/settings', async (req, res) => {
     return res.status(400).json({ error: 'Der Twitch-Token muss mit „oauth:“ beginnen.' });
   }
   try {
-    if (oauthInput) settingSet.run('twitch_oauth', encryptSecret(oauthInput));
-    settingSet.run('twitch_channel', channel);
-    settingSet.run('youtube_music', JSON.stringify(music));
+    if (oauthInput) await settingSet('twitch_oauth', encryptSecret(oauthInput));
+    await settingSet('twitch_channel', channel);
+    await settingSet('youtube_music', JSON.stringify(music));
   } catch (error) {
+    console.error('Admin settings could not be saved:', error.message);
     return res.status(503).json({ error: error.message });
   }
   twitchSettings = {
@@ -311,25 +360,26 @@ function launchMatch() {
   emitState();
 }
 
-function finishRound(winnerIndex) {
+async function finishRound(winnerIndex) {
   lobby.phase = 'roundOver';
   lobby.phaseEndsAt = Date.now() + 2_000;
   if (winnerIndex === 0 || winnerIndex === 1) {
     lobby.score[winnerIndex] += 1;
     const winner = lobby.players[winnerIndex];
     if (winner && !winner.isBot) {
-      database.prepare('UPDATE players SET points = points + 1 WHERE id = ?').run(winner.userId);
-      database.prepare(`
+      await client.execute({ sql: 'UPDATE players SET points = points + 1 WHERE id = ?', args: [winner.userId] });
+      await client.execute({ sql: `
         INSERT INTO player_games(player_id, game_id, wins, points) VALUES(?, ?, 1, 1)
         ON CONFLICT(player_id, game_id) DO UPDATE SET wins = wins + 1, points = points + 1
-      `).run(winner.userId, lobby.game.id);
+      `, args: [winner.userId, lobby.game.id] });
+      winner.stats.points += 1;
     }
   }
   emitState();
 
   if (lobby.score.some((score) => score >= lobby.firstTo)) {
     lobby.winner = lobby.players[lobby.score[0] > lobby.score[1] ? 0 : 1]?.name ?? 'Champion';
-    recordMatch(lobby.score[0] > lobby.score[1] ? 0 : 1);
+    await recordMatch(lobby.score[0] > lobby.score[1] ? 0 : 1);
     lobby.phase = 'victory';
     lobby.phaseEndsAt = Date.now() + 6_000;
     emitState();
@@ -366,41 +416,49 @@ function checkAdmin(socket, token) {
   return socket.connected && constantTimeAdminCheck(token);
 }
 
-function recordMatch(winnerIndex) {
+async function updateMatchStats(player, elo, won) {
+  await client.execute({
+    sql: 'UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?',
+    args: [elo, won ? 1 : 0, won ? 0 : 1, player.userId]
+  });
+  player.stats.elo = elo;
+  player.stats.wins += won ? 1 : 0;
+  player.stats.losses += won ? 0 : 1;
+  player.stats.matches += 1;
+}
+
+async function recordMatch(winnerIndex) {
   if (lobby.matchRecorded) return;
-  lobby.matchRecorded = true;
   const winner = lobby.players[winnerIndex];
   if (!winner) return;
   const humans = lobby.players.filter((player) => !player.isBot);
   if (humans.length === 2) {
     const [left, right] = humans;
-    const leftStats = profileStats.get(left.userId);
-    const rightStats = profileStats.get(right.userId);
+    const leftStats = left.stats;
+    const rightStats = right.stats;
     const expectedLeft = 1 / (1 + 10 ** ((rightStats.elo - leftStats.elo) / 400));
     const leftWon = winner.userId === left.userId;
     const leftElo = Math.round(leftStats.elo + 32 * ((leftWon ? 1 : 0) - expectedLeft));
     const rightElo = Math.round(rightStats.elo + 32 * ((leftWon ? 0 : 1) - (1 - expectedLeft)));
-    database.prepare('UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?')
-      .run(leftElo, leftWon ? 1 : 0, leftWon ? 0 : 1, left.userId);
-    database.prepare('UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?')
-      .run(rightElo, leftWon ? 0 : 1, leftWon ? 1 : 0, right.userId);
+    await updateMatchStats(left, leftElo, leftWon);
+    await updateMatchStats(right, rightElo, !leftWon);
   } else {
     const player = humans[0];
     if (!player) return;
-    const stats = profileStats.get(player.userId);
+    const stats = player.stats;
     const playerWon = winner.userId === player.userId;
     const expected = 1 / (1 + 10 ** ((1_000 - stats.elo) / 400));
     const elo = Math.round(stats.elo + 32 * ((playerWon ? 1 : 0) - expected));
-    database.prepare('UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?')
-      .run(elo, playerWon ? 1 : 0, playerWon ? 0 : 1, player.userId);
+    await updateMatchStats(player, elo, playerWon);
   }
+  lobby.matchRecorded = true;
 }
 
 io.on('connection', (socket) => {
   socket.emit('state', getPublicState());
   socket.on('state:request', () => socket.emit('state', getPublicState()));
 
-  socket.on('join', (payload, ack) => {
+  socket.on('join', async (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     if (socketPlayers.has(socket.id)) return reply({ ok: false, error: 'Du bist bereits in der Lobby.' });
     if (lobby.phase !== 'lobby') return reply({ ok: false, error: 'Das Match läuft bereits. Die nächste Lobby öffnet gleich.' });
@@ -413,28 +471,35 @@ io.on('connection', (socket) => {
     }
 
     const nameKey = name.toLocaleLowerCase('de-DE');
-    let account = typeof payload?.sessionToken === 'string'
-      ? profileBySession.get(sessionHash(payload.sessionToken))
-      : null;
-    let sessionToken = payload?.sessionToken;
-    if (account) {
-      const owner = profileByName.get(nameKey);
-      if (owner && owner.id !== account.id) return reply({ ok: false, error: 'Dieser Name gehört bereits einem anderen Profil.' });
-      profileUpdate.run(name, nameKey, avatar, account.id);
-    } else {
-      if (profileByName.get(nameKey)) return reply({ ok: false, error: 'Name bereits vergeben. Nutze das gespeicherte Profil auf diesem Gerät.' });
-      sessionToken = randomBytes(32).toString('base64url');
-      const id = randomUUID();
-      profileCreate.run(id, sessionHash(sessionToken), name, nameKey, avatar);
-      account = profileStats.get(id);
+    try {
+      let account = typeof payload?.sessionToken === 'string'
+        ? await profileBySession(sessionHash(payload.sessionToken))
+        : null;
+      let sessionToken = payload?.sessionToken;
+      if (account) {
+        const owner = await profileByName(nameKey);
+        if (owner && owner.id !== account.id) return reply({ ok: false, error: 'Dieser Name gehört bereits einem anderen Profil.' });
+        await profileUpdate(name, nameKey, avatar, account.id);
+        account = { ...account, name, name_key: nameKey, avatar };
+      } else {
+        if (await profileByName(nameKey)) return reply({ ok: false, error: 'Name bereits vergeben. Nutze das gespeicherte Profil auf diesem Gerät.' });
+        sessionToken = randomBytes(32).toString('base64url');
+        const id = randomUUID();
+        await profileCreate(id, sessionHash(sessionToken), name, nameKey, avatar);
+        account = await profileStats(id);
+      }
+      if (!socket.connected) return;
+      const player = { socketId: socket.id, userId: account.id, name, avatar, stats: account, isBot: false };
+      lobby.players.push(player);
+      socketPlayers.set(socket.id, player);
+      inputState.set(socket.id, { x: 0.5, y: 0.5, primary: false, secondary: false, updatedAt: Date.now() });
+      reply({ ok: true, playerIndex: lobby.players.length - 1, lobbyId: lobby.id, sessionToken });
+      emitState();
+      if (lobby.botQueued) insertBot();
+    } catch (error) {
+      console.error('Player profile could not be loaded or saved:', error.message);
+      reply({ ok: false, error: 'Spielerprofil ist derzeit nicht verfügbar.' });
     }
-    const player = { socketId: socket.id, userId: account.id, name, avatar, isBot: false };
-    lobby.players.push(player);
-    socketPlayers.set(socket.id, player);
-    inputState.set(socket.id, { x: 0.5, y: 0.5, primary: false, secondary: false, updatedAt: Date.now() });
-    reply({ ok: true, playerIndex: lobby.players.length - 1, lobbyId: lobby.id, sessionToken });
-    emitState();
-    if (lobby.botQueued) insertBot();
   });
 
   socket.on('match:start', (payload, ack) => {
@@ -503,7 +568,7 @@ io.on('connection', (socket) => {
           lobby.score = [lobby.firstTo, 0];
           lobby.phase = 'victory';
           lobby.phaseEndsAt = Date.now() + 5_000;
-          recordMatch(0);
+          void recordMatch(0).catch((error) => console.error('Match statistics could not be saved:', error.message));
         } else if (lobby.players.length === 0) {
           closeMatchAndRotate();
           return;
@@ -528,33 +593,42 @@ function botInput(player, state, time) {
   };
 }
 
-function tick() {
-  const now = Date.now();
-  if (lobby.phase === 'countdown' && now >= lobby.phaseEndsAt) {
-    lobby.phase = 'playing';
-    lobby.phaseEndsAt = now + ROUND_LIMIT_MS;
-    emitState();
-  } else if (lobby.phase === 'playing') {
-    const inputs = lobby.players.map((player) => {
-      if (player.isBot) return botInput(player, lobby.gameState, now);
-      const current = inputState.get(player.socketId);
-      if (!current || now - current.updatedAt > 250) return { x: 0.5, y: 0.5, primary: false, secondary: false };
-      return current;
-    });
-    lobby.gameState = lobby.game.step(lobby.gameState, inputs, TICK_MS / 1_000);
-    if (lobby.gameState.progress.some((progress) => progress >= 100)) {
-      finishRound(lobby.gameState.progress[0] === lobby.gameState.progress[1] ? null : (lobby.gameState.progress[0] > lobby.gameState.progress[1] ? 0 : 1));
-    } else if (now >= lobby.phaseEndsAt) {
-      finishRound(lobby.gameState.progress[0] === lobby.gameState.progress[1] ? null : (lobby.gameState.progress[0] > lobby.gameState.progress[1] ? 0 : 1));
-    }
-    if (now - lastBroadcastAt >= 100) {
-      lastBroadcastAt = now;
+let tickRunning = false;
+async function tick() {
+  if (tickRunning) return;
+  tickRunning = true;
+  try {
+    const now = Date.now();
+    if (lobby.phase === 'countdown' && now >= lobby.phaseEndsAt) {
+      lobby.phase = 'playing';
+      lobby.phaseEndsAt = now + ROUND_LIMIT_MS;
       emitState();
+    } else if (lobby.phase === 'playing') {
+      const inputs = lobby.players.map((player) => {
+        if (player.isBot) return botInput(player, lobby.gameState, now);
+        const current = inputState.get(player.socketId);
+        if (!current || now - current.updatedAt > 250) return { x: 0.5, y: 0.5, primary: false, secondary: false };
+        return current;
+      });
+      lobby.gameState = lobby.game.step(lobby.gameState, inputs, TICK_MS / 1_000);
+      if (lobby.gameState.progress.some((progress) => progress >= 100)) {
+        await finishRound(lobby.gameState.progress[0] === lobby.gameState.progress[1] ? null : (lobby.gameState.progress[0] > lobby.gameState.progress[1] ? 0 : 1));
+      } else if (now >= lobby.phaseEndsAt) {
+        await finishRound(lobby.gameState.progress[0] === lobby.gameState.progress[1] ? null : (lobby.gameState.progress[0] > lobby.gameState.progress[1] ? 0 : 1));
+      }
+      if (now - lastBroadcastAt >= 100) {
+        lastBroadcastAt = now;
+        emitState();
+      }
+    } else if (lobby.phase === 'roundOver' && now >= lobby.phaseEndsAt) {
+      launchMatch();
+    } else if (lobby.phase === 'victory' && now >= lobby.phaseEndsAt) {
+      closeMatchAndRotate();
     }
-  } else if (lobby.phase === 'roundOver' && now >= lobby.phaseEndsAt) {
-    launchMatch();
-  } else if (lobby.phase === 'victory' && now >= lobby.phaseEndsAt) {
-    closeMatchAndRotate();
+  } catch (error) {
+    console.error('Game state could not be persisted:', error.message);
+  } finally {
+    tickRunning = false;
   }
 }
 
@@ -605,14 +679,16 @@ async function configureTwitch() {
 
 httpServer.listen(PORT, () => {
   console.info(`Neon Arena listening on port ${PORT}`);
-  timer = setInterval(tick, TICK_MS);
+  timer = setInterval(() => void tick(), TICK_MS);
   void configureTwitch();
 });
 
 function shutdown() {
   clearInterval(timer);
   void twitchClient?.disconnect();
-  httpServer.close(() => process.exit(0));
+  httpServer.close(() => {
+    void client.close().then(() => process.exit(0));
+  });
 }
 process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);

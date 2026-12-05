@@ -14,7 +14,7 @@ npm start
 
 In `.env` mindestens ein starkes `ADMIN_TOKEN` und ein zufälliges `SETTINGS_ENCRYPTION_KEY` setzen. Das Twitch-Konto und die Musikliste können anschließend in der Admin-Konsole eingetragen werden. Die App ist unter `http://localhost:3000` erreichbar.
 
-Spielerprofile werden ohne Passwort als lokale Arena-Identität angelegt. Ein zufälliges, gehasht gespeichertes Sitzungstoken bindet das Profil an den Browser; Name, Elo, Siege, Punkte und Spielstatistiken bleiben in SQLite erhalten. Das Sitzungstoken nicht aus dem Browser-Speicher löschen, wenn das Profil weiterverwendet werden soll.
+Spielerprofile werden ohne Passwort als lokale Arena-Identität angelegt. Ein zufälliges, gehasht gespeichertes Sitzungstoken bindet das Profil an den Browser; Name, Elo, Siege, Punkte und Spielstatistiken bleiben in der konfigurierten LibSQL-Datenbank erhalten. Für dauerhafte Cloud-Speicherung `TURSO_DATABASE_URL` und `TURSO_AUTH_TOKEN` in `.env` eintragen. Ohne `TURSO_DATABASE_URL` nutzt der Server lokal `./data/arena.db`. Das Sitzungstoken nicht aus dem Browser-Speicher löschen, wenn das Profil weiterverwendet werden soll.
 
 ## Render
 
@@ -28,13 +28,12 @@ Die Kurzfassung der exakten technischen Einstellungen:
 - **Build Command:** `npm ci`
 - **Start Command:** `npm start`
 - **Health Check:** `/healthz`
-- **Persistent Disk:** Mount Path `/var/data`
-- **Datenbankvariable:** `DATA_DIR=/var/data`
+- **Datenbankvariablen:** `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` (Turso-Datenbank)
 - **Pflicht-Umgebungsvariablen:** `ADMIN_TOKEN`, `SETTINGS_ENCRYPTION_KEY`
 - **Nach dem ersten Deploy:** `PUBLIC_URL=https://DEINE-RENDER-URL`
 - **Nicht setzen:** `PORT` (Render setzt den Port automatisch)
 
-Die Datenbank enthält Profile und Spielstatistiken. Twitch-OAuth wird AES-256-GCM-verschlüsselt gespeichert; dafür muss `SETTINGS_ENCRYPTION_KEY` stabil und geheim bleiben. Ohne Render Persistent Disk sind lokale SQLite-Daten bei einem Neustart/Deploy nicht dauerhaft. Twitch-Variablen (`TWITCH_CHANNEL` und `TWITCH_OAUTH`) sind optional, wenn die Daten stattdessen im verschlüsselten Admin-Menü eingetragen werden.
+Die Turso-Datenbank enthält Profile und Spielstatistiken. Twitch-OAuth wird AES-256-GCM-verschlüsselt gespeichert; dafür muss `SETTINGS_ENCRYPTION_KEY` stabil und geheim bleiben. Für dauerhafte Cloud-Speicherung müssen `TURSO_DATABASE_URL` und `TURSO_AUTH_TOKEN` als Render-Umgebungsvariablen gesetzt sein. Ohne Datenbank-URL verwendet der Server die lokale Datei `./data/arena.db`, die auf Render nicht dauerhaft ist. Twitch-Variablen (`TWITCH_CHANNEL` und `TWITCH_OAUTH`) sind optional, wenn die Daten stattdessen im verschlüsselten Admin-Menü eingetragen werden.
 
 Im Admin-Menü einen Twitch-Kanal und ein OAuth-Token im Format `oauth:…` eintragen. Das Token wird dem Browser nach dem Speichern nicht zurückgegeben. Mit **LIVE STARTEN** wird der Link zur aktuellen Lobby im Chat gepostet; am Matchende rotiert die Lobby. `!bot` oder **BOT HINZUFÜGEN** setzt einen Bot als Gegner in die wartende Lobby. Der Lobby-Ersteller wählt FIRST TO 1–20 und startet anschließend das Match.
 

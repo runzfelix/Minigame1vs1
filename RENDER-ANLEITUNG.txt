@@ -190,6 +190,55 @@ Wichtig:
 Ohne diese Kombination gehen Profile und Einstellungen bei jedem Neustart oder
 Redeploy verloren.
 
+WICHTIGER KORREKTUR-SCHRITT BEI DER FEHLERMELDUNG
+"EACCES: permission denied, mkdir '/var/data'"
+
+Diese Fehlermeldung bedeutet, dass DATA_DIR=/var/data gesetzt ist, aber der
+Mount der Persistent Disk fehlt oder noch nicht wirksam ist. In diesem Zustand
+darfst du nicht nur eine Datei oder einen Ordner auf Render löschen oder
+ändern. Lege zuerst die Disk wie oben beschrieben korrekt an.
+
+1. Render Dashboard > neon-arena > "Disks" öffnen.
+2. Prüfen, ob eine Disk eingetragen ist.
+3. Falls keine Disk eingetragen ist, auf "Add Disk" klicken.
+4. Name: neon-arena-data
+5. Mount Path: /var/data
+6. Size: mindestens 1 GB
+7. Speichern.
+8. Render Dashboard > neon-arena > "Environment" öffnen.
+9. DATA_DIR prüfen:
+
+   Key:   DATA_DIR
+   Value: /var/data
+
+10. Falls DATA_DIR nicht vorhanden ist, diese Variable hinzufügen.
+11. Auf "Save Changes" klicken.
+12. Danach "Manual Deploy" > "Deploy latest commit" oder "Clear build cache &
+    deploy" wählen.
+
+Ein Web Service muss einen bezahlten Plan besitzen, bevor eine Persistent Disk
+hinzugefügt werden kann. Falls "Add Disk" nicht verfügbar ist oder ein Upgrade
+angezeigt wird, zuerst den Plan des Web Service wechseln und danach die Disk
+hinzufügen.
+
+Nach dem erneuten Deploy muss in den Logs stehen:
+- "Neon Arena listening on port ..." als erfolgreicher Start
+- kein "EACCES: permission denied, mkdir '/var/data'"
+
+Falls die Disk bereits eingetragen ist und der Fehler trotzdem erscheint:
+- Mount Path darf nicht auf /data, /mnt/data oder einen Pfad unter dem Projekt
+  zeigen. Er muss exakt /var/data sein.
+- Die Disk darf keine Leerzeichen oder einen abschließenden Schrägstrich im
+  Mount Path enthalten.
+- Service und Disk müssen dieselbe Region besitzen.
+- Die Variable DATA_DIR muss exakt /var/data sein.
+- Die Seite einmal neu laden und einen weiteren Manual Deploy starten.
+
+Wenn dieser Fehler auch nach diesen Prüfungen weiterkommt, lösche noch keine
+vorhandene Disk. Öffne im Render Dashboard für den Service "Shell" nicht als
+Lösungsweg, sondern sende Render Support den vollständigen Log und teile mit:
+Mount Path /var/data, DATA_DIR=/var/data und Name des betroffenen Web Service.
+
 
 7. PUBLIC_URL UND AUTOMATIC DEPLOYS EINRICHTEN
 -----------------------------------------------

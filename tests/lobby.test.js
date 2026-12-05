@@ -22,7 +22,7 @@ test('lobby waits for a configured first-to target and protects admin settings',
   const dataDir = mkdtempSync(path.join(tmpdir(), 'neon-arena-test-'));
   const child = spawn(process.execPath, ['server.js'], {
     cwd: process.cwd(),
-    env: { ...process.env, PORT: String(port), DATA_DIR: dataDir, ADMIN_TOKEN: 'integration-token', SETTINGS_ENCRYPTION_KEY: 'integration-key', TWITCH_CHANNEL: '', TWITCH_OAUTH: '' },
+    env: { ...process.env, PORT: String(port), TURSO_DATABASE_URL: `file:${path.join(dataDir, 'arena.db')}`, TURSO_AUTH_TOKEN: '', ADMIN_TOKEN: 'integration-token', SETTINGS_ENCRYPTION_KEY: 'integration-key', TWITCH_CHANNEL: '', TWITCH_OAUTH: '' },
     stdio: 'ignore'
   });
   const sockets = [];
