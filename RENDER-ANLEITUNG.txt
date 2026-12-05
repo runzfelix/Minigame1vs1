@@ -2,8 +2,8 @@ NEON ARENA – VOLLSTÄNDIGE RENDER-EINRICHTUNG
 =============================================
 
 Diese Anleitung ist für Anfänger. Alle Felder, Befehle und Reihenfolgen stehen
-unten vollständig. Für dauerhafte Spielerprofile, Elo-Werte und
-Twitch-Einstellungen wird eine Render Persistent Disk benötigt.
+unten vollständig. Spielerprofile, Elo-Werte, Statistiken und verschlüsselte
+Twitch-Einstellungen werden dauerhaft in einer Turso-Datenbank gespeichert.
 
 
 1. VORAUSSETZUNGEN
@@ -12,8 +12,8 @@ Twitch-Einstellungen wird eine Render Persistent Disk benötigt.
 Du benötigst:
 - ein GitHub-Konto
 - ein Render-Konto
+- ein Turso-Konto mit einer angelegten Datenbank
 - dieses Projekt in einem GitHub-Repository
-- für die dauerhafte Datenspeicherung einen bezahlten Render Web-Service-Plan
 
 Vor dem Hochladen darf NICHT hochgeladen werden:
 - die Datei .env
@@ -21,7 +21,7 @@ Vor dem Hochladen darf NICHT hochgeladen werden:
 - dein ADMIN_TOKEN
 - dein SETTINGS_ENCRYPTION_KEY
 - der Ordner node_modules
-- der Ordner data
+- lokale Datenbankdateien im Ordner data
 
 Diese Ausschlüsse stehen bereits in der Datei .gitignore. Prüfe zusätzlich,
 dass keine Geheimnisse in README.md oder Quellcode stehen.
@@ -72,7 +72,7 @@ Nach dem Push prüfen:
 - package-lock.json ist vorhanden.
 - server.js ist vorhanden.
 - .env ist NICHT sichtbar.
-- data/neon-arena.sqlite ist NICHT sichtbar.
+- data/arena.db ist NICHT sichtbar.
 - node_modules ist NICHT sichtbar.
 
 
@@ -97,8 +97,7 @@ Felder auf der Render-Seite genau so eintragen:
    neon-arena
 
    Region:
-   Eine Region wählen. Die Region des späteren Disks muss dieselbe sein.
-   Frankfurt ist eine passende Wahl für Europa.
+   Eine Region passend zur Turso-Datenbank wählen.
 
    Branch:
    main
@@ -122,8 +121,8 @@ Felder auf der Render-Seite genau so eintragen:
    /healthz
 
    Instance Type:
-   Einen bezahlten Plan wählen, wenn eine Persistent Disk verwendet werden soll.
-   Ein kostenloser Web-Service unterstützt keine Persistent Disk.
+   Nach Bedarf wählen. Die Datenbank liegt bei Turso und benötigt keine
+   Render Persistent Disk.
 
 Nicht eintragen:
 - Dockerfile
@@ -145,99 +144,36 @@ Für den allersten Deploy können diese Pflichtwerte eingetragen werden:
    NODE_VERSION = 24.22.1
    ADMIN_TOKEN = DEIN-ERSTES-GEHEIMNIS-AUS-SCHRITT-2
    SETTINGS_ENCRYPTION_KEY = DEIN-ZWEITES-GEHEIMNIS-AUS-SCHRITT-2
-   DATA_DIR = /var/data
+   TURSO_DATABASE_URL = libsql://DEINE-DATENBANK-DEIN-ORG.turso.io
+   TURSO_AUTH_TOKEN = DEIN_TURSO_AUTH_TOKEN
 
 Noch NICHT setzen:
 - PUBLIC_URL, weil die öffentliche URL erst nach dem ersten Deploy bekannt ist.
 - TWITCH_CHANNEL
 - TWITCH_OAUTH
 
-Die Variablennamen exakt groß schreiben. Leerzeichen im Namen sind nicht erlaubt.
+TURSO_DATABASE_URL und TURSO_AUTH_TOKEN erhältst du in Turso für die angelegte
+Datenbank. Erzeuge einen Datenbank-Auth-Token und kopiere URL und Token in die
+Render-Variablen. Behandle den Token wie ein Passwort. Die Namen exakt
+großschreiben; Leerzeichen im Namen sind nicht erlaubt.
 
 Klicke auf "Create Web Service" oder "Deploy Web Service".
 Der erste Build kann einige Minuten dauern.
 
 
-6. PERSISTENT DISK ERSTELLEN
-----------------------------
+6. TURSO-DATENBANK PRÜFEN
+-------------------------
 
-Nach dem ersten erfolgreichen oder laufenden Deploy:
-1. Im Render Dashboard den Service neon-arena öffnen.
-2. Links "Disks" klicken.
-3. "Add Disk" klicken.
-4. Diese Werte eintragen:
+Vor dem Deploy müssen TURSO_DATABASE_URL und TURSO_AUTH_TOKEN in den
+Environment Variables des Render-Service gespeichert sein. Prüfe, dass:
+- die URL zur angelegten Turso-Datenbank gehört und mit libsql:// beginnt.
+- der Auth-Token für diese Datenbank gültig ist.
+- beide Variablen exakt geschrieben sind und keine Platzhalter enthalten.
 
-   Name:
-   neon-arena-data
-
-   Mount Path:
-   /var/data
-
-   Size:
-   1 GB
-
-5. "Add Disk" bzw. "Save" bestätigen.
-
-Die Datenbank wird durch DATA_DIR=/var/data automatisch unter
-/var/data/neon-arena.sqlite gespeichert.
-
-Wichtig:
-- Mount Path muss exakt /var/data sein.
-- DATA_DIR muss exakt /var/data sein.
-- Disk und Web Service müssen in derselben Region sein.
-- Nach dem Hinzufügen startet Render den Dienst neu.
-
-Ohne diese Kombination gehen Profile und Einstellungen bei jedem Neustart oder
-Redeploy verloren.
-
-WICHTIGER KORREKTUR-SCHRITT BEI DER FEHLERMELDUNG
-"EACCES: permission denied, mkdir '/var/data'"
-
-Diese Fehlermeldung bedeutet, dass DATA_DIR=/var/data gesetzt ist, aber der
-Mount der Persistent Disk fehlt oder noch nicht wirksam ist. In diesem Zustand
-darfst du nicht nur eine Datei oder einen Ordner auf Render löschen oder
-ändern. Lege zuerst die Disk wie oben beschrieben korrekt an.
-
-1. Render Dashboard > neon-arena > "Disks" öffnen.
-2. Prüfen, ob eine Disk eingetragen ist.
-3. Falls keine Disk eingetragen ist, auf "Add Disk" klicken.
-4. Name: neon-arena-data
-5. Mount Path: /var/data
-6. Size: mindestens 1 GB
-7. Speichern.
-8. Render Dashboard > neon-arena > "Environment" öffnen.
-9. DATA_DIR prüfen:
-
-   Key:   DATA_DIR
-   Value: /var/data
-
-10. Falls DATA_DIR nicht vorhanden ist, diese Variable hinzufügen.
-11. Auf "Save Changes" klicken.
-12. Danach "Manual Deploy" > "Deploy latest commit" oder "Clear build cache &
-    deploy" wählen.
-
-Ein Web Service muss einen bezahlten Plan besitzen, bevor eine Persistent Disk
-hinzugefügt werden kann. Falls "Add Disk" nicht verfügbar ist oder ein Upgrade
-angezeigt wird, zuerst den Plan des Web Service wechseln und danach die Disk
-hinzufügen.
-
-Nach dem erneuten Deploy muss in den Logs stehen:
-- "Neon Arena listening on port ..." als erfolgreicher Start
-- kein "EACCES: permission denied, mkdir '/var/data'"
-
-Falls die Disk bereits eingetragen ist und der Fehler trotzdem erscheint:
-- Mount Path darf nicht auf /data, /mnt/data oder einen Pfad unter dem Projekt
-  zeigen. Er muss exakt /var/data sein.
-- Die Disk darf keine Leerzeichen oder einen abschließenden Schrägstrich im
-  Mount Path enthalten.
-- Service und Disk müssen dieselbe Region besitzen.
-- Die Variable DATA_DIR muss exakt /var/data sein.
-- Die Seite einmal neu laden und einen weiteren Manual Deploy starten.
-
-Wenn dieser Fehler auch nach diesen Prüfungen weiterkommt, lösche noch keine
-vorhandene Disk. Öffne im Render Dashboard für den Service "Shell" nicht als
-Lösungsweg, sondern sende Render Support den vollständigen Log und teile mit:
-Mount Path /var/data, DATA_DIR=/var/data und Name des betroffenen Web Service.
+Beim Start legt der Server die benötigten Tabellen automatisch an. Fehlt
+TURSO_DATABASE_URL, verwendet er als lokale Entwicklungsvorgabe
+./data/arena.db. Diese lokale Datei ist auf Render nicht dauerhaft; verlasse
+dich für den Produktivbetrieb deshalb nicht auf den Fallback.
 
 
 7. PUBLIC_URL UND AUTOMATIC DEPLOYS EINRICHTEN
@@ -301,7 +237,7 @@ Dann die Admin-Einstellungen öffnen.
 
 Empfehlung:
 Trage Twitch-Kanal und Twitch-OAuth im Admin-Menü ein. Dadurch werden beide
-verschlüsselt in der SQLite-Datenbank gespeichert.
+verschlüsselt in der Turso-Datenbank gespeichert.
 
 Für Twitch benötigst du:
 - den Kanallogin, dessen Chat der Bot betreten soll
@@ -373,14 +309,9 @@ Falls nicht: im Render Dashboard "Manual Deploy" > "Deploy latest commit".
 
 "Application failed to respond"
 - Die Service-Logs öffnen.
-- Auf Speicherfehler, fehlendes /var/data oder Fehler beim Öffnen der SQLite-
-  Datenbank prüfen.
-- DATA_DIR exakt auf /var/data setzen.
-- Bei bezahltem Plan Disk unter /var/data mounten.
-
-"Persistent Disk" wird nicht angeboten
-- Der kostenlose Web-Service-Plan unterstützt keine Persistent Disk.
-- Auf einen bezahlten Web-Service-Plan wechseln.
+- Auf Fehler bei der Verbindung zu Turso prüfen.
+- TURSO_DATABASE_URL und TURSO_AUTH_TOKEN auf Tippfehler, Platzhalter und
+  Gültigkeit prüfen.
 
 "Admin-Menü erlaubt keinen Zugang"
 - ADMIN_TOKEN genau mit dem in Render eingetragenen Wert vergleichen.
@@ -388,10 +319,9 @@ Falls nicht: im Render Dashboard "Manual Deploy" > "Deploy latest commit".
 - Nach dem Ändern des Tokens Render neu deployen.
 
 "Nach einem Deploy sind Einstellungen weg"
-- DATA_DIR=/var/data prüfen.
-- Mount Path=/var/data prüfen.
-- Disk und Service müssen dieselbe Region haben.
-- Prüfen, dass die SQLite-Datei /var/data/neon-arena.sqlite gespeichert wird.
+- TURSO_DATABASE_URL und TURSO_AUTH_TOKEN im Render-Service prüfen.
+- Sicherstellen, dass der Server nicht versehentlich den lokalen Fallback
+  ./data/arena.db ohne Turso-URL verwendet.
 
 "Twitch-Name oder Token funktioniert nicht"
 - Kanalname ohne #, @ und URL eintragen.
@@ -402,8 +332,7 @@ Falls nicht: im Render Dashboard "Manual Deploy" > "Deploy latest commit".
 - Bei Twitch-Verbindungsfehlern die Render-Logs prüfen.
 
 "Spielerprofile fehlen"
-- Prüfen, ob DATA_DIR auf /var/data zeigt.
-- Prüfen, ob die Disk angehängt ist.
+- Turso-Datenbank und ihre Zugangsdaten prüfen.
 - Browser-Sitzung prüfen: Das Profil ist an den Browser gebunden.
 
 
@@ -414,9 +343,9 @@ Environment Variable:
 Eine nicht sichtbare Konfigurationsangabe für den Server.
 Alle Render-Variablennamen müssen exakt geschrieben werden.
 
-Persistent Disk:
-Dauerhaftes Laufwerk für SQLite-Daten. Ohne Disk gehen Daten bei Neustarts/
-Redeploys verloren.
+Turso:
+Cloud-Datenbank, in der Spielerprofile, Statistiken und Einstellungen auch
+nach Neustarts und Redeploys erhalten bleiben.
 
 Health Check:
 Render prüft regelmäßig /healthz. Bei ok:true gilt der Dienst als erreichbar.
@@ -435,4 +364,3 @@ OFFIZIELLE RENDER-DOKUMENTATION
 
 Web Services: https://render.com/docs/web-services
 Node-Version: https://render.com/docs/node-version
-Disks:       https://render.com/docs/disks
