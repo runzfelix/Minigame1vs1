@@ -1,0 +1,618 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { createServer } from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import 'dotenv/config';
+import express from 'express';
+import { Server } from 'socket.io';
+import tmi from 'tmi.js';
+import { games } from './public/games/registry.js';
+
+const ROOT = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
+const SETTINGS_ENCRYPTION_KEY = process.env.SETTINGS_ENCRYPTION_KEY;
+const TICK_MS = 50;
+const ROUND_LIMIT_MS = 22_000;
+const MAX_PLAYERS = 2;
+const avatars = ['comet', 'pixel', 'nova', 'raven', 'echo', 'glitch', 'viper', 'orbit'];
+
+function shuffleGames() {
+  const queue = [...games];
+  for (let index = queue.length - 1; index > 0; index -= 1) {
+    const swap = Math.floor(Math.random() * (index + 1));
+    [queue[index], queue[swap]] = [queue[swap], queue[index]];
+  }
+  return queue;
+}
+
+mkdirSync(DATA_DIR, { recursive: true });
+const database = new DatabaseSync(path.join(DATA_DIR, 'neon-arena.sqlite'));
+database.exec(`
+  PRAGMA journal_mode = WAL;
+  CREATE TABLE IF NOT EXISTS players (
+    id TEXT PRIMARY KEY,
+    session_hash TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    name_key TEXT NOT NULL UNIQUE,
+    avatar TEXT NOT NULL,
+    elo INTEGER NOT NULL DEFAULT 1000,
+    wins INTEGER NOT NULL DEFAULT 0,
+    losses INTEGER NOT NULL DEFAULT 0,
+    matches INTEGER NOT NULL DEFAULT 0,
+    points INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE TABLE IF NOT EXISTS player_games (
+    player_id TEXT NOT NULL REFERENCES players(id),
+    game_id TEXT NOT NULL,
+    wins INTEGER NOT NULL DEFAULT 0,
+    points INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (player_id, game_id)
+  );
+  CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
+`);
+
+const settingGet = database.prepare('SELECT value FROM app_settings WHERE key = ?');
+const settingSet = database.prepare(`
+  INSERT INTO app_settings(key, value) VALUES(?, ?)
+  ON CONFLICT(key) DO UPDATE SET value = excluded.value
+`);
+
+function encryptSecret(value) {
+  if (!SETTINGS_ENCRYPTION_KEY) throw new Error('SETTINGS_ENCRYPTION_KEY fehlt auf dem Server.');
+  const key = createHash('sha256').update(SETTINGS_ENCRYPTION_KEY).digest();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+  return JSON.stringify({ iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), data: encrypted.toString('base64') });
+}
+
+function decryptSecret(value) {
+  if (!SETTINGS_ENCRYPTION_KEY) throw new Error('SETTINGS_ENCRYPTION_KEY fehlt auf dem Server.');
+  const payload = JSON.parse(value);
+  const key = createHash('sha256').update(SETTINGS_ENCRYPTION_KEY).digest();
+  const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(payload.iv, 'base64'));
+  decipher.setAuthTag(Buffer.from(payload.tag, 'base64'));
+  return Buffer.concat([decipher.update(Buffer.from(payload.data, 'base64')), decipher.final()]).toString('utf8');
+}
+
+function loadTwitchSettings() {
+  const savedChannel = settingGet.get('twitch_channel')?.value ?? '';
+  const savedOAuth = settingGet.get('twitch_oauth')?.value ?? '';
+  let oauth = '';
+  if (savedOAuth) {
+    try {
+      oauth = decryptSecret(savedOAuth);
+    } catch (error) {
+      console.error('Stored Twitch credentials could not be decrypted:', error.message);
+    }
+  } else oauth = process.env.TWITCH_OAUTH?.trim() ?? '';
+  return {
+    channel: (savedChannel || process.env.TWITCH_CHANNEL || '').trim().replace(/^#/, ''),
+    oauth
+  };
+}
+
+let twitchSettings = loadTwitchSettings();
+const profileBySession = database.prepare('SELECT * FROM players WHERE session_hash = ?');
+const profileByName = database.prepare('SELECT id FROM players WHERE name_key = ?');
+const profileCreate = database.prepare('INSERT INTO players(id, session_hash, name, name_key, avatar) VALUES(?, ?, ?, ?, ?)');
+const profileUpdate = database.prepare('UPDATE players SET name = ?, name_key = ?, avatar = ? WHERE id = ?');
+const profileStats = database.prepare('SELECT id, name, avatar, elo, wins, losses, matches, points FROM players WHERE id = ?');
+
+function sessionHash(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function playerBadge(elo) {
+  if (elo >= 2_000) return 'CYBER LEGEND';
+  if (elo >= 1_700) return 'NEON MASTER';
+  if (elo >= 1_400) return 'GLITCH HUNTER';
+  if (elo >= 1_150) return 'RISING STAR';
+  return 'ROOKIE';
+}
+
+function publicPlayer(player) {
+  if (player.isBot) return { name: player.name, avatar: player.avatar, isBot: true, elo: 1_000, wins: 0, matches: 0, points: 0, badge: 'NEON BOT' };
+  const stats = profileStats.get(player.userId);
+  return {
+    name: player.name,
+    avatar: player.avatar,
+    isBot: false,
+    elo: stats?.elo ?? 1_000,
+    wins: stats?.wins ?? 0,
+    matches: stats?.matches ?? 0,
+    points: stats?.points ?? 0,
+    badge: playerBadge(stats?.elo ?? 1_000)
+  };
+}
+
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '16kb' }));
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=()');
+  next();
+});
+app.use(express.static(path.join(ROOT, 'public'), {
+  maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0,
+  etag: true
+}));
+app.get('/healthz', (_req, res) => res.json({ ok: true, service: 'neon-arena' }));
+app.get('/api/public-settings', (_req, res) => {
+  res.json({ music: JSON.parse(settingGet.get('youtube_music')?.value ?? '[]') });
+});
+
+function constantTimeAdminCheck(token) {
+  if (!ADMIN_TOKEN || typeof token !== 'string') return false;
+  const actual = Buffer.from(token);
+  const expected = Buffer.from(ADMIN_TOKEN);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function youtubeVideoId(value) {
+  try {
+    const url = new URL(value);
+    if (url.hostname === 'youtu.be') return url.pathname.slice(1).match(/^[\w-]{11}$/)?.[0] ?? null;
+    if (['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(url.hostname)) {
+      return url.searchParams.get('v')?.match(/^[\w-]{11}$/)?.[0] ?? null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+app.get('/api/admin/settings', (req, res) => {
+  if (!constantTimeAdminCheck(req.get('x-admin-token'))) return res.status(401).json({ error: 'Admin-Token ungültig.' });
+  res.json({
+    channel: twitchSettings.channel,
+    oauthConfigured: Boolean(twitchSettings.oauth),
+    music: JSON.parse(settingGet.get('youtube_music')?.value ?? '[]')
+  });
+});
+
+app.put('/api/admin/settings', async (req, res) => {
+  if (!constantTimeAdminCheck(req.get('x-admin-token'))) return res.status(401).json({ error: 'Admin-Token ungültig.' });
+  const channel = typeof req.body?.channel === 'string' ? req.body.channel.trim().replace(/^#/, '') : twitchSettings.channel;
+  const oauthInput = typeof req.body?.oauth === 'string' ? req.body.oauth.trim() : '';
+  const musicInput = Array.isArray(req.body?.music) ? req.body.music : [];
+  const music = [...new Set(musicInput.map((link) => typeof link === 'string' ? youtubeVideoId(link) : null).filter(Boolean))].slice(0, 30);
+  if (channel && !/^[a-zA-Z0-9_]{1,25}$/.test(channel)) {
+    return res.status(400).json({ error: 'Der Twitch-Kanalname ist ungültig.' });
+  }
+  if (oauthInput && !oauthInput.startsWith('oauth:')) {
+    return res.status(400).json({ error: 'Der Twitch-Token muss mit „oauth:“ beginnen.' });
+  }
+  try {
+    if (oauthInput) settingSet.run('twitch_oauth', encryptSecret(oauthInput));
+    settingSet.run('twitch_channel', channel);
+    settingSet.run('youtube_music', JSON.stringify(music));
+  } catch (error) {
+    return res.status(503).json({ error: error.message });
+  }
+  twitchSettings = {
+    channel,
+    oauth: oauthInput || twitchSettings.oauth
+  };
+  await configureTwitch();
+  io.emit('settings:public', { music });
+  res.json({ ok: true, channel: twitchSettings.channel, oauthConfigured: Boolean(twitchSettings.oauth), music });
+});
+
+const httpServer = createServer(app);
+const io = new Server(httpServer, {
+  serveClient: true,
+  maxHttpBufferSize: 16_384,
+  pingInterval: 25_000,
+  pingTimeout: 20_000
+});
+
+function makeLobby({ botQueued = false } = {}) {
+  return {
+    id: randomUUID().slice(0, 8),
+    players: [],
+    live: false,
+    botQueued,
+    phase: 'lobby',
+    score: [0, 0],
+    firstTo: 5,
+    round: 0,
+    game: null,
+    gameState: null,
+    roundEndsAt: 0,
+    phaseEndsAt: 0,
+    gameQueue: shuffleGames(),
+    winner: null
+  };
+}
+
+let lobby = makeLobby();
+const socketPlayers = new Map();
+const inputState = new Map();
+let twitchClient = null;
+let lastTwitchPostAt = 0;
+let lastBroadcastAt = 0;
+let timer = null;
+
+function cleanName(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 18);
+}
+
+function getPublicState() {
+  return {
+    lobbyId: lobby.id,
+    players: lobby.players.map(publicPlayer),
+    live: lobby.live,
+    botQueued: lobby.botQueued,
+    phase: lobby.phase,
+    firstTo: lobby.firstTo,
+    serverTime: Date.now(),
+    score: lobby.score,
+    round: lobby.round,
+    game: lobby.game ? {
+      id: lobby.game.id,
+      name: lobby.game.name,
+      objective: lobby.game.objective,
+      mechanic: lobby.game.mechanic,
+      controls: lobby.game.controls,
+      accent: lobby.game.accent
+    } : null,
+    gameState: lobby.gameState,
+    phaseEndsAt: lobby.phaseEndsAt,
+    winner: lobby.winner
+  };
+}
+
+function broadcastState() {
+  io.emit('state', getPublicState());
+}
+
+function twitchReady() {
+  return twitchClient && twitchSettings.channel && twitchSettings.oauth;
+}
+
+async function postLobbyLink(reason = 'Spiele mit!') {
+  if (!lobby.live || !twitchReady()) return;
+  const now = Date.now();
+  if (now - lastTwitchPostAt < 1_500) return;
+  lastTwitchPostAt = now;
+  const host = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
+  const link = `${host.replace(/\/$/, '')}/?lobby=${lobby.id}`;
+  try {
+    await twitchClient.say(`#${twitchSettings.channel}`, `${reason} Jetzt in die Neon-Arena: ${link}`);
+  } catch (error) {
+    console.error('Twitch link post failed:', error.message);
+  }
+}
+
+function emitState() {
+  broadcastState();
+}
+
+function launchMatch() {
+  if (lobby.phase !== 'lobby' || lobby.players.length < MAX_PLAYERS || !lobby.firstTo) return;
+  lobby.phase = 'countdown';
+  lobby.phaseEndsAt = Date.now() + 3_000;
+  lobby.round += 1;
+  lobby.game = lobby.gameQueue[(lobby.round - 1) % lobby.gameQueue.length];
+  lobby.gameState = lobby.game.createState(lobby.round);
+  inputState.clear();
+  emitState();
+}
+
+function finishRound(winnerIndex) {
+  lobby.phase = 'roundOver';
+  lobby.phaseEndsAt = Date.now() + 2_000;
+  if (winnerIndex === 0 || winnerIndex === 1) {
+    lobby.score[winnerIndex] += 1;
+    const winner = lobby.players[winnerIndex];
+    if (winner && !winner.isBot) {
+      database.prepare('UPDATE players SET points = points + 1 WHERE id = ?').run(winner.userId);
+      database.prepare(`
+        INSERT INTO player_games(player_id, game_id, wins, points) VALUES(?, ?, 1, 1)
+        ON CONFLICT(player_id, game_id) DO UPDATE SET wins = wins + 1, points = points + 1
+      `).run(winner.userId, lobby.game.id);
+    }
+  }
+  emitState();
+
+  if (lobby.score.some((score) => score >= lobby.firstTo)) {
+    lobby.winner = lobby.players[lobby.score[0] > lobby.score[1] ? 0 : 1]?.name ?? 'Champion';
+    recordMatch(lobby.score[0] > lobby.score[1] ? 0 : 1);
+    lobby.phase = 'victory';
+    lobby.phaseEndsAt = Date.now() + 6_000;
+    emitState();
+  }
+}
+
+function closeMatchAndRotate() {
+  const wasLive = lobby.live;
+  const botQueued = lobby.botQueued;
+  for (const player of lobby.players) {
+    if (player.socketId) socketPlayers.delete(player.socketId);
+  }
+  lobby = makeLobby({ botQueued });
+  lobby.live = wasLive;
+  emitState();
+  if (wasLive) void postLobbyLink('Neue Runde, neues Glück!');
+}
+
+function insertBot() {
+  if (lobby.players.length >= MAX_PLAYERS || lobby.phase !== 'lobby') return false;
+  lobby.players.push({
+    socketId: null,
+    name: 'NEON BOT',
+    avatar: 'glitch',
+    isBot: true,
+    botLevel: 0.63
+  });
+  lobby.botQueued = false;
+  emitState();
+  return true;
+}
+
+function checkAdmin(socket, token) {
+  return socket.connected && constantTimeAdminCheck(token);
+}
+
+function recordMatch(winnerIndex) {
+  if (lobby.matchRecorded) return;
+  lobby.matchRecorded = true;
+  const winner = lobby.players[winnerIndex];
+  if (!winner) return;
+  const humans = lobby.players.filter((player) => !player.isBot);
+  if (humans.length === 2) {
+    const [left, right] = humans;
+    const leftStats = profileStats.get(left.userId);
+    const rightStats = profileStats.get(right.userId);
+    const expectedLeft = 1 / (1 + 10 ** ((rightStats.elo - leftStats.elo) / 400));
+    const leftWon = winner.userId === left.userId;
+    const leftElo = Math.round(leftStats.elo + 32 * ((leftWon ? 1 : 0) - expectedLeft));
+    const rightElo = Math.round(rightStats.elo + 32 * ((leftWon ? 0 : 1) - (1 - expectedLeft)));
+    database.prepare('UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?')
+      .run(leftElo, leftWon ? 1 : 0, leftWon ? 0 : 1, left.userId);
+    database.prepare('UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?')
+      .run(rightElo, leftWon ? 0 : 1, leftWon ? 1 : 0, right.userId);
+  } else {
+    const player = humans[0];
+    if (!player) return;
+    const stats = profileStats.get(player.userId);
+    const playerWon = winner.userId === player.userId;
+    const expected = 1 / (1 + 10 ** ((1_000 - stats.elo) / 400));
+    const elo = Math.round(stats.elo + 32 * ((playerWon ? 1 : 0) - expected));
+    database.prepare('UPDATE players SET elo = ?, wins = wins + ?, losses = losses + ?, matches = matches + 1 WHERE id = ?')
+      .run(elo, playerWon ? 1 : 0, playerWon ? 0 : 1, player.userId);
+  }
+}
+
+io.on('connection', (socket) => {
+  socket.emit('state', getPublicState());
+  socket.on('state:request', () => socket.emit('state', getPublicState()));
+
+  socket.on('join', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    if (socketPlayers.has(socket.id)) return reply({ ok: false, error: 'Du bist bereits in der Lobby.' });
+    if (lobby.phase !== 'lobby') return reply({ ok: false, error: 'Das Match läuft bereits. Die nächste Lobby öffnet gleich.' });
+    if (lobby.players.length >= MAX_PLAYERS) return reply({ ok: false, error: 'Die Lobby ist voll.' });
+    const name = cleanName(payload?.name);
+    const avatar = avatars.includes(payload?.avatar) ? payload.avatar : 'comet';
+    if (name.length < 2) return reply({ ok: false, error: 'Dein Name braucht mindestens 2 Zeichen.' });
+    if (lobby.players.some((player) => player.name.toLowerCase() === name.toLowerCase())) {
+      return reply({ ok: false, error: 'Dieser Name ist bereits in der Lobby.' });
+    }
+
+    const nameKey = name.toLocaleLowerCase('de-DE');
+    let account = typeof payload?.sessionToken === 'string'
+      ? profileBySession.get(sessionHash(payload.sessionToken))
+      : null;
+    let sessionToken = payload?.sessionToken;
+    if (account) {
+      const owner = profileByName.get(nameKey);
+      if (owner && owner.id !== account.id) return reply({ ok: false, error: 'Dieser Name gehört bereits einem anderen Profil.' });
+      profileUpdate.run(name, nameKey, avatar, account.id);
+    } else {
+      if (profileByName.get(nameKey)) return reply({ ok: false, error: 'Name bereits vergeben. Nutze das gespeicherte Profil auf diesem Gerät.' });
+      sessionToken = randomBytes(32).toString('base64url');
+      const id = randomUUID();
+      profileCreate.run(id, sessionHash(sessionToken), name, nameKey, avatar);
+      account = profileStats.get(id);
+    }
+    const player = { socketId: socket.id, userId: account.id, name, avatar, isBot: false };
+    lobby.players.push(player);
+    socketPlayers.set(socket.id, player);
+    inputState.set(socket.id, { x: 0.5, y: 0.5, primary: false, secondary: false, updatedAt: Date.now() });
+    reply({ ok: true, playerIndex: lobby.players.length - 1, lobbyId: lobby.id, sessionToken });
+    emitState();
+    if (lobby.botQueued) insertBot();
+  });
+
+  socket.on('match:start', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    const player = socketPlayers.get(socket.id);
+    const firstTo = Number(payload?.firstTo);
+    if (!player || lobby.phase !== 'lobby') return reply({ ok: false, error: 'Du bist nicht in einer startbereiten Lobby.' });
+    if (lobby.players[0]?.socketId !== socket.id) return reply({ ok: false, error: 'Nur der Lobby-Ersteller kann das Duell starten.' });
+    if (lobby.players.length !== MAX_PLAYERS) return reply({ ok: false, error: 'Warte auf einen zweiten Spieler oder starte ein Bot-Duell.' });
+    if (!Number.isInteger(firstTo) || firstTo < 1 || firstTo > 20) return reply({ ok: false, error: 'Wähle ein Ziel zwischen 1 und 20 Punkten.' });
+    lobby.firstTo = firstTo;
+    reply({ ok: true });
+    launchMatch();
+  });
+
+  socket.on('input', (payload) => {
+    const player = socketPlayers.get(socket.id);
+    if (!player || player.isBot || lobby.phase !== 'playing') return;
+    const current = inputState.get(socket.id);
+    if (!current) return;
+    if (Date.now() - current.updatedAt < 24) return;
+    const x = Number(payload?.x);
+    const y = Number(payload?.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    inputState.set(socket.id, {
+      x: Math.max(0, Math.min(1, x)),
+      y: Math.max(0, Math.min(1, y)),
+      primary: Boolean(payload?.primary),
+      secondary: Boolean(payload?.secondary),
+      updatedAt: Date.now()
+    });
+  });
+
+  socket.on('bot:request', (ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    if (!lobby.players.some((player) => player.socketId === socket.id)) {
+      return reply({ ok: false, error: 'Tritt zuerst der Lobby bei.' });
+    }
+    if (lobby.phase !== 'lobby' || lobby.players.length !== 1) {
+      return reply({ ok: false, error: 'Der Bot kann nur in einer freien Lobby gestartet werden.' });
+    }
+    insertBot();
+    reply({ ok: true });
+  });
+
+  socket.on('live:set', async (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    if (!checkAdmin(socket, payload?.token)) return reply({ ok: false, error: 'Admin-Token ungültig.' });
+    lobby.live = Boolean(payload?.enabled);
+    emitState();
+    if (lobby.live) await postLobbyLink();
+    reply({ ok: true, live: lobby.live });
+  });
+
+  socket.on('disconnect', () => {
+    const player = socketPlayers.get(socket.id);
+    socketPlayers.delete(socket.id);
+    inputState.delete(socket.id);
+    if (!player) return;
+    const index = lobby.players.findIndex((entry) => entry.socketId === socket.id);
+    if (index >= 0) {
+      lobby.players.splice(index, 1);
+      if (lobby.phase !== 'lobby') {
+        if (lobby.players.length === 1) {
+          lobby.winner = lobby.players[0].name;
+          lobby.score = [lobby.firstTo, 0];
+          lobby.phase = 'victory';
+          lobby.phaseEndsAt = Date.now() + 5_000;
+          recordMatch(0);
+        } else if (lobby.players.length === 0) {
+          closeMatchAndRotate();
+          return;
+        } else {
+          lobby.phase = 'roundOver';
+          lobby.phaseEndsAt = Date.now() + 1_500;
+        }
+      }
+      emitState();
+    }
+  });
+});
+
+function botInput(player, state, time) {
+  const input = lobby.game?.botInput?.(state, time);
+  if (!input) return { x: 0.5, y: 0.5, primary: false, secondary: false };
+  return {
+    x: Number.isFinite(input.x) ? Math.max(0, Math.min(1, input.x)) : 0.5,
+    y: Number.isFinite(input.y) ? Math.max(0, Math.min(1, input.y)) : 0.5,
+    primary: Boolean(input.primary),
+    secondary: Boolean(input.secondary)
+  };
+}
+
+function tick() {
+  const now = Date.now();
+  if (lobby.phase === 'countdown' && now >= lobby.phaseEndsAt) {
+    lobby.phase = 'playing';
+    lobby.phaseEndsAt = now + ROUND_LIMIT_MS;
+    emitState();
+  } else if (lobby.phase === 'playing') {
+    const inputs = lobby.players.map((player) => {
+      if (player.isBot) return botInput(player, lobby.gameState, now);
+      const current = inputState.get(player.socketId);
+      if (!current || now - current.updatedAt > 250) return { x: 0.5, y: 0.5, primary: false, secondary: false };
+      return current;
+    });
+    lobby.gameState = lobby.game.step(lobby.gameState, inputs, TICK_MS / 1_000);
+    if (lobby.gameState.progress.some((progress) => progress >= 100)) {
+      finishRound(lobby.gameState.progress[0] === lobby.gameState.progress[1] ? null : (lobby.gameState.progress[0] > lobby.gameState.progress[1] ? 0 : 1));
+    } else if (now >= lobby.phaseEndsAt) {
+      finishRound(lobby.gameState.progress[0] === lobby.gameState.progress[1] ? null : (lobby.gameState.progress[0] > lobby.gameState.progress[1] ? 0 : 1));
+    }
+    if (now - lastBroadcastAt >= 100) {
+      lastBroadcastAt = now;
+      emitState();
+    }
+  } else if (lobby.phase === 'roundOver' && now >= lobby.phaseEndsAt) {
+    launchMatch();
+  } else if (lobby.phase === 'victory' && now >= lobby.phaseEndsAt) {
+    closeMatchAndRotate();
+  }
+}
+
+async function startTwitch() {
+  if (!twitchSettings.channel || !twitchSettings.oauth) {
+    console.info('Twitch integration disabled: set TWITCH_CHANNEL and TWITCH_OAUTH.');
+    return;
+  }
+  twitchClient = new tmi.Client({
+    options: { skipUpdatingEmotesets: true },
+    connection: { reconnect: true, secure: true },
+    identity: { username: twitchSettings.channel, password: twitchSettings.oauth },
+    channels: [twitchSettings.channel]
+  });
+  twitchClient.on('message', async (_channel, _tags, message, self) => {
+    if (self || message.trim().toLowerCase() !== '!bot') return;
+    lobby.botQueued = true;
+    if (lobby.phase === 'lobby' && lobby.players.length === 1) insertBot();
+    else {
+      emitState();
+      if (lobby.live && lobby.phase === 'lobby' && lobby.players.length === 0) {
+        await postLobbyLink('🤖 Bot-Duell:');
+      }
+    }
+  });
+  twitchClient.on('connected', () => console.info(`Twitch bot connected to #${twitchSettings.channel}`));
+  twitchClient.on('disconnected', (reason) => console.error('Twitch bot disconnected:', reason));
+  try {
+    await twitchClient.connect();
+  } catch (error) {
+    console.error('Twitch connection failed:', error.message);
+    twitchClient = null;
+  }
+}
+
+async function configureTwitch() {
+  if (twitchClient) {
+    const current = twitchClient;
+    twitchClient = null;
+    try {
+      await current.disconnect();
+    } catch (error) {
+      console.error('Twitch disconnect failed:', error.message);
+    }
+  }
+  await startTwitch();
+}
+
+httpServer.listen(PORT, () => {
+  console.info(`Neon Arena listening on port ${PORT}`);
+  timer = setInterval(tick, TICK_MS);
+  void configureTwitch();
+});
+
+function shutdown() {
+  clearInterval(timer);
+  void twitchClient?.disconnect();
+  httpServer.close(() => process.exit(0));
+}
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);

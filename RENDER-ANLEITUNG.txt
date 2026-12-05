@@ -1,0 +1,150 @@
+NEON ARENA – RENDER EINRICHTUNG
+===============================
+
+Diese Anleitung stellt die App als öffentlichen Render Web Service bereit.
+Für dauerhafte Spielerprofile und Einstellungen ist ein Render Persistent
+Disk erforderlich. Render-Webservices ohne Disk haben ein flüchtiges Dateisystem.
+
+
+1. CODE IN EIN GIT-HOSTING-REPOSITORY ÜBERTRAGEN
+------------------------------------------------
+
+Render muss auf ein Git-Repository zugreifen können. Nutze vorzugsweise ein
+privates Repository, damit der Quellcode nicht öffentlich ist.
+
+Vor dem Push prüfen:
+- .env, Twitch-Tokens, ADMIN_TOKEN und echte Schlüssel niemals committen.
+- .gitignore schließt .env, node_modules und data/ aus.
+- .env.example enthält nur leere Beispielwerte.
+
+Im Git-Anbieter das Repository mit Render verbinden. Danach kann Render den
+gewählten Branch bei jedem Push automatisch neu deployen.
+
+
+2. RENDER WEB SERVICE ANLEGEN
+-----------------------------
+
+Im Render Dashboard:
+1. New > Web Service wählen.
+2. Das Git-Repository verbinden und den Branch (üblicherweise main) auswählen.
+3. Als Runtime/Language Node wählen.
+4. Folgende Werte eintragen:
+
+   Build Command:       npm ci
+   Start Command:       npm start
+   Health Check Path:   /healthz
+
+   Root Directory leer lassen, wenn package.json direkt im Repository-Root
+   liegt. Bei einem Monorepo stattdessen den Ordner der App eintragen.
+
+5. Unter Advanced die Environment Variables aus Abschnitt 3 eintragen.
+6. Einen bezahlten Web-Service-Plan wählen, wenn die Disk aus Abschnitt 4
+   benötigt wird. Render Persistent Disks sind nicht für Free Web Services
+   verfügbar.
+7. Deploy Web Service starten.
+
+Render stellt die App anschließend unter einer URL wie
+https://neon-arena-xxxx.onrender.com bereit. PORT nicht selbst setzen:
+Render verwaltet den Port.
+
+
+3. ENVIRONMENT VARIABLES / SECRETS
+----------------------------------
+
+Im Render Service unter Environment folgende Werte eintragen:
+
+NODE_VERSION               24.22.1
+PUBLIC_URL                 https://DEIN-SERVICE.onrender.com
+ADMIN_TOKEN                EIN-EIGENES-LANGES-ZUFAELLIGES-GEHEIMNIS
+SETTINGS_ENCRYPTION_KEY    EIN ANDERES LANGES-ZUFAELLIGES-GEHEIMNIS
+DATA_DIR                   /var/data
+
+Wichtig:
+- PUBLIC_URL muss exakt der öffentlichen Render-URL entsprechen, ohne
+  abschließenden Schrägstrich.
+- ADMIN_TOKEN schützen und nicht in Git, Screenshots oder Chatnachrichten
+  veröffentlichen.
+- SETTINGS_ENCRYPTION_KEY dauerhaft unverändert und geheim halten. Der Server
+  benötigt diesen Schlüssel, um gespeicherte Twitch-OAuth-Daten wieder zu
+  entschlüsseln. Bei Schlüsselverlust müssen Twitch-Daten neu eingetragen
+  werden.
+- Die beiden Geheimnisse voneinander unterscheiden und mit einem
+  Passwortmanager oder einem sicheren Zufallsgenerator erstellen.
+- NODE_VERSION 24.22.1 ist eine konkrete Node-Version; package.json akzeptiert
+  Node >=22.13.0 und <25.
+- PORT nicht setzen.
+
+Twitch kann entweder hier als Secrets setzen:
+
+TWITCH_CHANNEL              DEIN_TWITCH_KANALNAME
+TWITCH_OAUTH                oauth:DEIN_TWITCH_OAUTH_TOKEN
+
+oder später im Admin-Menü eingetragen werden. Bei der Admin-Methode werden
+Twitch-Kanal und OAuth verschlüsselt in SQLite gespeichert. Das OAuth-Token
+muss zum Kanal-Konto passen, das der Bot beim Chat-Login verwendet, und
+chat:read sowie chat:edit erlauben.
+
+Nach Änderungen an Environment Variables muss Render den Service neu deployen.
+
+
+4. PERSISTENT DISK FÜR PROFILE UND EINSTELLUNGEN
+------------------------------------------------
+
+Im Render Service unter Disks eine Persistent Disk hinzufügen:
+
+   Mount Path:   /var/data
+   Size:         mindestens 1 GB (bei Render verfügbare Mindestgröße beachten)
+
+Danach prüfen, dass die Environment Variable DATA_DIR ebenfalls /var/data ist.
+Die SQLite-Datenbank wird dort als neon-arena.sqlite gespeichert.
+
+Ohne diese Disk können Namen, Elo, Punkte und Admin-Einstellungen bei einem
+Redeploy oder Neustart verloren gehen. Die Disk und der Service müssen in
+derselben Render-Region liegen.
+
+
+5. ERSTEN START UND FUNKTIONSTEST
+---------------------------------
+
+Nach erfolgreichem Deploy:
+1. Render Logs prüfen. Der Server sollte „Neon Arena listening on port ...“
+   ausgeben.
+2. https://DEIN-SERVICE.onrender.com/healthz öffnen. Erwartet wird JSON mit
+   "ok": true.
+3. Die Haupt-URL öffnen, Namen und Avatar wählen.
+4. „GEGEN KI SPIELEN“ drücken. In der Lobby First-to 1–20 wählen und das Duell
+   starten. So lässt sich die Vorschau ohne zweiten menschlichen Spieler testen.
+5. Für Twitch oben das Admin-Menü öffnen, ADMIN_TOKEN eingeben, Kanal und
+   OAuth-Token eintragen, Einstellungen speichern und „LIVE STARTEN“ drücken.
+   Der Bot postet dann den Lobby-Link in den Twitch-Chat.
+6. Musik-URLs im Admin-Menü nur hinzufügen, wenn die Streaming-Rechte dafür
+   vorliegen. YouTube-Wiedergabe startet nach einer Nutzerinteraktion.
+
+
+6. FEHLERSUCHE
+--------------
+
+Health Check schlägt fehl:
+- Render Logs öffnen.
+- Prüfen, ob Build „npm ci“ erfolgreich war und Start „npm start“ lautet.
+- Prüfen, ob Node 24.22.1 oder eine unterstützte Version >=22.13.0 und <25
+  verwendet wird.
+
+Profile/Einstellungen verschwinden:
+- Disk-Mount Path /var/data und DATA_DIR=/var/data kontrollieren.
+- Prüfen, ob der Service-Plan Persistent Disks unterstützt.
+
+Admin-Menü weist Token zurück:
+- ADMIN_TOKEN exakt prüfen und sicherstellen, dass der Service nach dem Setzen
+  der Variable neu deployed wurde.
+
+Twitch-Bot verbindet nicht oder schreibt nicht:
+- Kanalnamen ohne # eintragen.
+- OAuth-Token und die chat:read-/chat:edit-Berechtigungen prüfen.
+- Render Logs auf Twitch-Verbindungsfehler prüfen.
+- Twitch kann erst mit einem echten Token zuverlässig getestet werden.
+
+Render-Dokumentation:
+https://render.com/docs/web-services
+https://render.com/docs/node-version
+https://render.com/docs/disks
