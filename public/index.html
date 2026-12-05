@@ -106,7 +106,12 @@
 
       <aside id="musicDock" class="music-dock is-hidden">
         <button id="musicToggle" type="button" aria-label="Musikplayer öffnen">♫ MUSIC</button>
-        <div class="music-player"><iframe id="musicFrame" title="YouTube-Musikplayer" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe><button id="nextTrack" type="button">NEXT TRACK ↗</button></div>
+        <div class="music-player">
+          <iframe id="musicFrame" title="YouTube-Musikplayer" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
+          <p class="music-help">Auf dem iPad im Player auf ▶ tippen, falls Autoplay blockiert wird.</p>
+          <a id="openMusicTrack" target="_blank" rel="noopener noreferrer">TRACK IN YOUTUBE ÖFFNEN ↗</a>
+          <button id="nextTrack" type="button">NEXT TRACK ↗</button>
+        </div>
       </aside>
 
       <div id="toast" class="toast" role="status" aria-live="polite"></div>

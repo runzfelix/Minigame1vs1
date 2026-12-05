@@ -34,6 +34,9 @@ let adminToken = '';
 let lastInputSent = 0;
 let pointerPressed = false;
 let pointerSecondary = false;
+let pointerPressedAt = 0;
+let pointerReleaseTimer = 0;
+const activePointers = new Set();
 let pointerPosition = { x: 0.5, y: 0.5 };
 let particles = [];
 let shake = 0;
@@ -358,7 +361,8 @@ function loadMusicTrack() {
   if (!musicIds.length) return;
   const id = musicIds[musicIndex % musicIds.length];
   const playlist = musicIds.join(',');
-  $('#musicFrame').src = `https://www.youtube-nocookie.com/embed/${id}?playlist=${playlist}&autoplay=1&loop=1&rel=0`;
+  $('#musicFrame').src = `https://www.youtube-nocookie.com/embed/${id}?playlist=${playlist}&autoplay=1&playsinline=1&controls=1&loop=1&rel=0`;
+  $('#openMusicTrack').href = `https://www.youtube.com/watch?v=${id}`;
 }
 
 $('#musicToggle').addEventListener('click', () => {
@@ -428,7 +432,9 @@ function updateLobbyScreen() {
     emitJoin();
   }
 
-  $('#roundLabel').textContent = state.phase === 'lobby' ? 'WARTERAUM' : `ROUND ${String(state.round ?? 0).padStart(2, '0')}`;
+  $('#roundLabel').textContent = state.phase === 'lobby'
+    ? 'WARTERAUM'
+    : `ROUND ${String(state.round ?? 0).padStart(2, '0')} · GAME ${state.game?.number ?? '—'}/50`;
   if (state.game) {
     $('#gameName').textContent = state.game.name.toUpperCase();
     $('#objective').textContent = state.game.objective;
@@ -1037,6 +1043,18 @@ function sendInput(force = false) {
   });
 }
 
+function releasePointerInput(force = false) {
+  clearTimeout(pointerReleaseTimer);
+  const remaining = 100 - (performance.now() - pointerPressedAt);
+  if (!force && pointerPressed && remaining > 0) {
+    pointerReleaseTimer = setTimeout(() => releasePointerInput(true), remaining);
+    return;
+  }
+  pointerPressed = false;
+  pointerSecondary = false;
+  sendInput(true);
+}
+
 function updatePointer(event) {
   const bounds = canvas.getBoundingClientRect();
   const screenX = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
@@ -1051,10 +1069,16 @@ canvas.addEventListener('pointerdown', (event) => {
   if (state?.phase !== 'playing' || !joined) return;
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
+  if (!activePointers.size && (pointerPressed || pointerSecondary)) releasePointerInput(true);
+  activePointers.add(event.pointerId);
   updatePointer(event);
+  clearTimeout(pointerReleaseTimer);
   if (event.button === 2 || event.shiftKey) pointerSecondary = true;
   else if (pointerPressed) pointerSecondary = true;
-  else pointerPressed = true;
+  else {
+    pointerPressed = true;
+    pointerPressedAt = performance.now();
+  }
   tone(250, .035, 'sine', .02);
   sendInput(true);
 });
@@ -1064,14 +1088,14 @@ canvas.addEventListener('pointermove', (event) => {
 });
 canvas.addEventListener('pointerup', (event) => {
   if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
-  pointerPressed = false;
-  pointerSecondary = false;
-  sendInput(true);
+  activePointers.delete(event.pointerId);
+  if (activePointers.size) return;
+  releasePointerInput();
 });
-canvas.addEventListener('pointercancel', () => {
-  pointerPressed = false;
-  pointerSecondary = false;
-  sendInput(true);
+canvas.addEventListener('pointercancel', (event) => {
+  activePointers.delete(event.pointerId);
+  if (activePointers.size) return;
+  releasePointerInput(true);
 });
 canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 window.addEventListener('keydown', (event) => {
@@ -1091,9 +1115,8 @@ window.addEventListener('keyup', (event) => {
   sendInput(true);
 });
 window.addEventListener('blur', () => {
-  pointerPressed = false;
-  pointerSecondary = false;
-  sendInput(true);
+  activePointers.clear();
+  releasePointerInput(true);
 });
 
 if (socket) {
@@ -1130,7 +1153,11 @@ if (socket) {
   socket.on('settings:public', (settings) => {
     musicIds = settings.music ?? [];
     $('#musicDock').classList.toggle('is-hidden', musicIds.length === 0);
-    if (musicIds.length && $('.music-player').classList.contains('open')) loadMusicTrack();
+    if (!musicIds.length) $('#musicFrame').src = 'about:blank';
+    else if ($('.music-player').classList.contains('open')) {
+      musicIndex %= musicIds.length;
+      loadMusicTrack();
+    }
   });
 }
 

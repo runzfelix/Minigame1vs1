@@ -311,6 +311,7 @@ function getPublicState() {
     round: lobby.round,
     game: lobby.game ? {
       id: lobby.game.id,
+      number: lobby.game.number,
       name: lobby.game.name,
       objective: lobby.game.objective,
       mechanic: lobby.game.mechanic,

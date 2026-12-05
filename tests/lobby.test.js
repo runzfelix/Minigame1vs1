@@ -101,6 +101,8 @@ test('lobby waits for a configured first-to target and protects admin settings',
   assert.equal(started.ok, true);
   const countdown = await countdownState;
   assert.equal(countdown.firstTo, 20);
+  assert.ok(Number.isInteger(countdown.game.number));
+  assert.ok(countdown.game.number >= 1 && countdown.game.number <= 50);
   assert.match(countdown.game.accent, /^#[\da-f]{6}$/i);
 
   const noToken = await fetch(`${base}/api/admin/settings`);
