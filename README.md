@@ -37,7 +37,7 @@ Die Turso-Datenbank enthält Profile und Spielstatistiken. Twitch-OAuth wird AES
 
 Im Admin-Menü einen Twitch-Kanal und ein OAuth-Token im Format `oauth:…` eintragen. Das Token wird dem Browser nach dem Speichern nicht zurückgegeben. Mit **LIVE STARTEN** wird der Link zur aktuellen Lobby im Chat gepostet; am Matchende rotiert die Lobby. `!bot` oder **BOT HINZUFÜGEN** setzt einen Bot als Gegner in die wartende Lobby. Der Lobby-Ersteller wählt FIRST TO 1–20 und startet anschließend das Match.
 
-YouTube-Video-Links können als Musikrotation gespeichert werden. Die Wiedergabe startet nach dem Öffnen des Players, da Browser Audio-Autoplay ohne Nutzerinteraktion blockieren. Nur Inhalte mit passenden Streaming-Rechten verwenden.
+YouTube-Video-Links (watch, youtu.be, Shorts, Live oder Embed) können als Musikrotation gespeichert werden. Zuschauer können im Twitch-Chat mit `!sr <YouTube-Link>` einen Titel anfragen. Gültige Titel werden direkt zur Playlist hinzugefügt; doppelte Titel werden nicht erneut eingetragen, pro Nutzer gilt ein Cooldown von 10 Sekunden. Ist der Player im Stream-Browser bereits geöffnet, wechselt er zum angefragten Titel. Zum Start muss der Player einmal geöffnet werden, da Browser Audio-Autoplay ohne Nutzerinteraktion blockieren. Auf dem iPad bei Bedarf im YouTube-Player auf ▶ tippen. Nur Inhalte mit passenden Streaming-Rechten verwenden.
 
 ## Entwicklung / Tests
 

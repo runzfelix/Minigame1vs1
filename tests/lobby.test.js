@@ -49,15 +49,17 @@ test('lobby waits for a configured first-to target and protects admin settings',
   const homepage = await fetch(base);
   assert.equal(homepage.status, 200);
   assert.match(await homepage.text(), /id="gameCanvas"/);
-  assert.equal((await fetch(`${base}/app.js`)).status, 200);
+  const appScript = await fetch(`${base}/app.js`);
+  assert.equal(appScript.status, 200);
+  assert.equal(appScript.headers.get('cache-control'), 'no-cache');
   assert.equal((await fetch(`${base}/styles.css`)).status, 200);
 
-  async function join(name, sessionToken) {
+  async function join(name, sessionToken, avatar = 'comet') {
     const socket = connect(base, { transports: ['websocket'] });
     sockets.push(socket);
     await once(socket, 'connect');
     return new Promise((resolve, reject) => {
-      socket.emit('join', { name, avatar: 'comet', sessionToken }, (result) => {
+      socket.emit('join', { name, avatar, sessionToken }, (result) => {
         if (!result?.ok) reject(new Error(result?.error));
         else resolve({ socket, result });
       });
@@ -70,7 +72,7 @@ test('lobby waits for a configured first-to target and protects admin settings',
   firstAccount.socket.disconnect();
   await firstDisconnected;
   const first = await join('PilotOne', firstAccount.result.sessionToken);
-  const second = await join('PilotTwo');
+  const second = await join('PilotTwo', undefined, 'phantom');
   assert.equal(first.result.playerIndex, 0);
   assert.equal(second.result.playerIndex, 1);
   const lobbyState = await new Promise((resolve) => {
@@ -84,8 +86,10 @@ test('lobby waits for a configured first-to target and protects admin settings',
     setTimeout(() => resolve(null), 300);
   });
   assert.ok(lobbyState, 'two players remain queued until the host starts a match');
+  assert.equal(lobbyState.players[1].avatar, 'phantom');
   const beforeStart = await fetch(`${base}/api/public-settings`).then((response) => response.json());
   assert.deepEqual(beforeStart.music, []);
+  assert.equal(beforeStart.latestRequest, null);
 
   const countdownState = new Promise((resolve) => {
     const handler = (state) => {

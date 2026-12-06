@@ -49,23 +49,36 @@ sein.
 3. CODE AUF GITHUB HOCHLADEN
 ----------------------------
 
-GitHub-Bildschirm:
+Wenn das Projekt noch kein GitHub-Repository hat:
 1. Melde dich bei github.com an.
 2. Öffne https://github.com/new.
 3. Bei "Repository name" einen Namen eingeben, zum Beispiel neon-arena.
 4. "Private" auswählen.
 5. "Create repository" klicken.
 
+Wenn das Projekt bereits auf GitHub liegt, kein zweites Repository erstellen.
+Verwende das vorhandene Repository. Prüfe im Terminal mit `git remote -v`, dass
+`origin` auf dieses Repository zeigt.
+
 Terminal im Projektordner:
 
    git add .
    git commit -m "Neon Arena Render deployment"
-   git branch -M main
-   git remote add origin https://github.com/DEIN-NAME/neon-arena.git
+
+Prüfe mit `git remote -v`, ob bereits ein `origin` eingerichtet ist. Wenn ja,
+prüfe, dass es das richtige GitHub-Repository ist, und pushe:
+
+   git push
+
+Nur wenn noch kein `origin` eingerichtet ist, füge ihn hinzu und pushe zum
+ersten Mal:
+
+   git remote add origin https://github.com/DEIN-NAME/DEIN-REPOSITORY.git
    git push -u origin main
 
-"DEIN-NAME" ersetzen und bei GitHub anmelden, falls ein Anmeldefenster
-erscheint.
+Ersetze `DEIN-NAME` und `DEIN-REPOSITORY` durch die GitHub-Angaben. Falls dein
+Branch nicht `main` heißt, verwende stattdessen seinen Namen. Melde dich bei
+GitHub an, falls ein Anmeldefenster erscheint.
 
 Nach dem Push prüfen:
 - package.json ist vorhanden.
@@ -83,7 +96,7 @@ Nach dem Push prüfen:
 2. Rechts oben oder auf der Seite auf "New +" klicken.
 3. "Web Service" klicken.
 4. Bei "Git Provider" GitHub verbinden und den Zugriff autorisieren.
-5. Das Repository neon-arena auswählen.
+5. Das in Schritt 3 verwendete GitHub-Repository auswählen.
 6. "Connect" klicken.
 
 Wenn das Repository nicht angezeigt wird:
@@ -107,9 +120,6 @@ Felder auf der Render-Seite genau so eintragen:
 
    Runtime:
    Node
-
-   Node Version:
-   24.22.1
 
    Build Command:
    npm ci
@@ -155,7 +165,9 @@ Noch NICHT setzen:
 TURSO_DATABASE_URL und TURSO_AUTH_TOKEN erhältst du in Turso für die angelegte
 Datenbank. Erzeuge einen Datenbank-Auth-Token und kopiere URL und Token in die
 Render-Variablen. Behandle den Token wie ein Passwort. Die Namen exakt
-großschreiben; Leerzeichen im Namen sind nicht erlaubt.
+großschreiben; Leerzeichen im Namen sind nicht erlaubt. `NODE_VERSION` ist
+die Render-Umgebungsvariable für die Node-Version; ein separates Feld dafür
+ist beim Anlegen des Web Service nicht erforderlich.
 
 Klicke auf "Create Web Service" oder "Deploy Web Service".
 Der erste Build kann einige Minuten dauern.
@@ -256,6 +268,17 @@ Der Wert muss mit oauth: beginnen.
 Nach dem Speichern:
 - "LIVE STARTEN" anklicken
 - Der Bot sollte den Lobby-Link in den Twitch-Chat posten
+- Zuschauer können `!sr https://youtu.be/VIDEO_ID` senden, um einen Titel
+  direkt zur Musik-Playlist hinzuzufügen.
+- Angenommen werden unterstützte YouTube-Links mit einer plausiblen
+  11-stelligen Video-ID. Ob das Video tatsächlich existiert oder eingebettet
+  werden darf, prüft die App nicht. Doppelte Video-IDs werden nicht erneut
+  hinzugefügt; pro Nutzer gilt ein Cooldown von 10 Sekunden.
+- Die Playlist fasst höchstens 30 Titel. Ist sie voll, ersetzt eine neue
+  Anfrage den ältesten Titel.
+- Ist der Musikplayer im Stream-Browser geöffnet, wechselt er zum neuen Titel.
+  Der Player muss zuerst durch einen Klick geöffnet werden, weil Browser
+  Autoplay blockieren können.
 
 Der OAuth-Token darf nicht in GitHub oder Git-Commits landen.
 Für die Umgebungsvarianten alternativ bei Render:
@@ -272,8 +295,15 @@ Admin-Menü eingerichtet wird.
 
 Nur YouTube- beziehungsweise passende Stream-Links hinzufügen, für die du
 die erforderlichen Rechte hast.
-Die Wiedergabe beginnt erst nach einer Nutzerinteraktion des Browsers.
-Die Links können im Admin-Menü gespeichert werden.
+YouTube-Video-Links im Format watch, youtu.be, Shorts, Live oder Embed werden
+unterstützt. Die Links können im Admin-Menü gespeichert oder mit
+`!sr <YouTube-Link>` im Twitch-Chat direkt zur Playlist hinzugefügt werden.
+Die App prüft das URL-Format und die Video-ID, aber nicht, ob das Video noch
+verfügbar oder einbettbar ist.
+Öffne unten rechts "MUSIC"; falls das iPad Autoplay blockiert, tippe im
+YouTube-Player auf ▶. Manche Videos erlauben keine Einbettung; öffne diese
+über "TRACK IN YOUTUBE ÖFFNEN". Verwende nur Musik, für die du die
+erforderlichen Streaming-Rechte besitzt.
 
 
 11. ÄNDERUNGEN SPÄTER VERÖFFENTLICHEN

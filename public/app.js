@@ -1,18 +1,16 @@
+import { avatarImage, avatars } from './avatars.js';
+import { youtubeVideoId } from './youtube.js';
+
 const socket = window.io?.({ transports: ['websocket', 'polling'] });
 const $ = (selector) => document.querySelector(selector);
 const canvas = $('#gameCanvas');
 const ctx = canvas.getContext('2d', { alpha: false });
-const avatars = [
-  { id: 'comet', icon: '☄', name: 'COMET' },
-  { id: 'pixel', icon: '▦', name: 'PIXEL' },
-  { id: 'nova', icon: '✳', name: 'NOVA' },
-  { id: 'raven', icon: '◈', name: 'RAVEN' },
-  { id: 'echo', icon: '◉', name: 'ECHO' },
-  { id: 'glitch', icon: '⌁', name: 'GLITCH' },
-  { id: 'viper', icon: '⌁', name: 'VIPER' },
-  { id: 'orbit', icon: '◎', name: 'ORBIT' }
-];
 const avatarFor = (id) => avatars.find((avatar) => avatar.id === id) ?? avatars[0];
+const avatarImages = new Map(avatars.map(({ id }) => {
+  const image = new Image();
+  image.src = avatarImage(id);
+  return [id, image];
+}));
 const query = new URLSearchParams(location.search);
 let state = null;
 let profile = null;
@@ -27,6 +25,11 @@ let serverClockOffset = 0;
 let lastPhase = '';
 let lastCount = '';
 let lastPulse = 0;
+let lastGameId = '';
+let gameIntroTimeout = 0;
+let previousState = null;
+let stateReceivedAt = 0;
+let snapshotDuration = 100;
 let audioContext = null;
 let soundEnabled = true;
 let toastTimeout = 0;
@@ -47,6 +50,11 @@ let staticStars = [];
 let lastFrame = 0;
 let musicIds = [];
 let musicIndex = 0;
+const fonts = {
+  space: '"Space Grotesk", system-ui, sans-serif',
+  rajdhani: '"Rajdhani", system-ui, sans-serif',
+  orbitron: '"Orbitron", system-ui, sans-serif'
+};
 
 const firstToSelect = $('#firstToSelect');
 for (let points = 1; points <= 20; points += 1) {
@@ -66,21 +74,48 @@ for (const avatar of avatars) {
   button.setAttribute('role', 'radio');
   button.setAttribute('aria-label', avatar.name);
   button.setAttribute('aria-checked', String(avatar.id === selectedAvatar));
-  button.textContent = avatar.icon;
+  const image = document.createElement('img');
+  image.src = avatarImage(avatar.id);
+  image.alt = '';
+  button.append(image);
   if (avatar.id === selectedAvatar) button.classList.add('selected');
   button.addEventListener('click', () => selectAvatar(avatar.id));
   avatarPicker.append(button);
 }
+selectAvatar(selectedAvatar);
 
 function selectAvatar(id) {
   selectedAvatar = id;
   const avatar = avatarFor(id);
   $('#avatarName').textContent = avatar.name;
+  const preview = $('#avatarPreview');
+  preview.style.setProperty('--avatar-accent', avatar.colors[0]);
+  showAvatar(preview, avatar.id);
   for (const button of avatarPicker.children) {
     const active = button.dataset.avatar === id;
     button.classList.toggle('selected', active);
     button.setAttribute('aria-checked', String(active));
+    if (active) button.style.setProperty('--avatar-accent', avatar.colors[0]);
   }
+}
+
+function showAvatar(element, id) {
+  if (!id) {
+    if (element.dataset.avatarId === '') return;
+    element.replaceChildren(document.createTextNode('✦'));
+    element.dataset.avatarId = '';
+    element.removeAttribute('aria-label');
+    return;
+  }
+  const avatar = avatarFor(id);
+  if (element.dataset.avatarId === avatar.id && element.querySelector('img')) return;
+  const image = document.createElement('img');
+  image.src = avatarImage(avatar.id);
+  image.alt = avatar.name;
+  image.className = 'avatar-portrait';
+  element.replaceChildren(image);
+  element.dataset.avatarId = avatar.id;
+  element.setAttribute('aria-label', avatar.name);
 }
 
 function showToast(message) {
@@ -90,6 +125,56 @@ function showToast(message) {
   clearTimeout(toastTimeout);
   toastTimeout = setTimeout(() => toast.classList.remove('show'), 3_000);
 }
+
+function applyAppearance(theme, font) {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.setProperty('--sans', fonts[font]);
+  document.documentElement.style.setProperty('--display', fonts[font]);
+}
+
+function saveAppearance(event) {
+  const isThemeChange = ['themeSelect', 'startThemeSelect'].includes(event.currentTarget.id);
+  const theme = isThemeChange ? event.currentTarget.value : $('#themeSelect').value;
+  const font = isThemeChange ? $('#fontSelect').value : event.currentTarget.value;
+  $('#themeSelect').value = theme;
+  $('#startThemeSelect').value = theme;
+  $('#fontSelect').value = font;
+  $('#startFontSelect').value = font;
+  applyAppearance(theme, font);
+  try {
+    localStorage.setItem('neonArenaAppearance', JSON.stringify({ theme, font }));
+  } catch (error) {
+    console.warn('Could not save appearance preferences:', error.message);
+  }
+}
+
+try {
+  const savedAppearance = JSON.parse(localStorage.getItem('neonArenaAppearance') ?? 'null');
+  const theme = ['neon', 'aurora', 'ember'].includes(savedAppearance?.theme) ? savedAppearance.theme : 'neon';
+  const font = Object.hasOwn(fonts, savedAppearance?.font) ? savedAppearance.font : 'space';
+  $('#themeSelect').value = theme;
+  $('#startThemeSelect').value = theme;
+  $('#fontSelect').value = font;
+  $('#startFontSelect').value = font;
+  applyAppearance(theme, font);
+} catch (error) {
+  console.warn('Could not restore appearance preferences:', error.message);
+  applyAppearance('neon', 'space');
+}
+
+for (const id of ['themeSelect', 'startThemeSelect', 'fontSelect', 'startFontSelect']) {
+  $(`#${id}`).addEventListener('change', saveAppearance);
+}
+$('#appearanceButton').addEventListener('click', () => {
+  const panel = $('#appearancePanel');
+  const isOpen = panel.classList.contains('is-hidden');
+  panel.classList.toggle('is-hidden', !isOpen);
+  $('#appearanceButton').setAttribute('aria-expanded', String(isOpen));
+});
+$('#appearanceClose').addEventListener('click', () => {
+  $('#appearancePanel').classList.add('is-hidden');
+  $('#appearanceButton').setAttribute('aria-expanded', 'false');
+});
 
 function tone(frequency, duration = 0.12, type = 'sine', volume = 0.07) {
   if (!soundEnabled) return;
@@ -336,12 +421,12 @@ $('#saveSettings').addEventListener('click', async () => {
 
 $('#addMusic').addEventListener('click', () => {
   const url = $('#youtubeUrl').value.trim();
-  const match = url.match(/(?:youtu\.be\/|youtube\.com\/watch\?v=)([\w-]{11})/);
-  if (!match) {
+  const id = youtubeVideoId(url);
+  if (!id) {
     $('#adminError').textContent = 'Bitte einen gültigen YouTube-Video-Link einfügen.';
     return;
   }
-  if (!musicIds.includes(match[1])) musicIds.push(match[1]);
+  if (!musicIds.includes(id)) musicIds.push(id);
   $('#youtubeUrl').value = '';
   renderMusicList();
 });
@@ -361,7 +446,7 @@ function loadMusicTrack() {
   if (!musicIds.length) return;
   const id = musicIds[musicIndex % musicIds.length];
   const playlist = musicIds.join(',');
-  $('#musicFrame').src = `https://www.youtube-nocookie.com/embed/${id}?playlist=${playlist}&autoplay=1&playsinline=1&controls=1&loop=1&rel=0`;
+  $('#musicFrame').src = `https://www.youtube.com/embed/${id}?playlist=${playlist}&autoplay=1&playsinline=1&controls=1&loop=1&rel=0`;
   $('#openMusicTrack').href = `https://www.youtube.com/watch?v=${id}`;
 }
 
@@ -380,7 +465,14 @@ fetch('/api/public-settings')
   .then((response) => response.json())
   .then((settings) => {
     musicIds = settings.music ?? [];
-    if (musicIds.length) $('#musicDock').classList.remove('is-hidden');
+    if (settings.latestRequest) {
+      const requestedIndex = musicIds.indexOf(settings.latestRequest);
+      if (requestedIndex >= 0) musicIndex = requestedIndex;
+    }
+    if (musicIds.length) {
+      $('#musicDock').classList.remove('is-hidden');
+      if ($('.music-player').classList.contains('open')) loadMusicTrack();
+    }
   })
   .catch((error) => console.warn('Could not load music settings:', error.message));
 
@@ -393,8 +485,8 @@ function updateLobbyScreen() {
   const right = players[1];
   $('#leftName').textContent = left?.name?.toUpperCase() ?? 'SPIELER 01';
   $('#rightName').textContent = right?.name?.toUpperCase() ?? 'SPIELER 02';
-  $('#leftAvatar').textContent = left ? avatarFor(left.avatar).icon : '✦';
-  $('#rightAvatar').textContent = right ? avatarFor(right.avatar).icon : '✦';
+  showAvatar($('#leftAvatar'), left?.avatar);
+  showAvatar($('#rightAvatar'), right?.avatar);
   $('#leftScore').textContent = state.score?.[0] ?? 0;
   $('#rightScore').textContent = state.score?.[1] ?? 0;
   $('#leftStatus').textContent = left ? (left.isBot ? 'KI ONLINE' : 'CHALLENGER ONLINE') : 'SLOT FREI';
@@ -410,7 +502,7 @@ function updateLobbyScreen() {
   if (joined && isMatch) $('#waitingScreen').classList.add('is-hidden');
   else if (joined && state.phase === 'lobby') {
     $('#waitingScreen').classList.remove('is-hidden');
-    $('#waitingAvatar').textContent = avatarFor(profile?.avatar).icon;
+    showAvatar($('#waitingAvatar'), profile?.avatar);
     $('#waitingPlayerOne').textContent = `${players[0]?.name?.toUpperCase() ?? 'PLAYER 01'} · ${players[0]?.name?.toLowerCase() === profile?.name?.toLowerCase() ? 'DU' : 'ONLINE'}`;
     $('#waitingPlayerTwo').textContent = players[1] ? `${players[1].name.toUpperCase()} · ONLINE` : 'PLAYER 02 · OFFEN';
     $('#waitingBotButton').classList.toggle('is-hidden', players.length !== 1);
@@ -435,6 +527,15 @@ function updateLobbyScreen() {
   $('#roundLabel').textContent = state.phase === 'lobby'
     ? 'WARTERAUM'
     : `ROUND ${String(state.round ?? 0).padStart(2, '0')} · GAME ${state.game?.number ?? '—'}/50`;
+  const gameId = state.game?.id ?? '';
+  if (!gameId) {
+    lastGameId = '';
+  }
+  else if (gameId !== lastGameId) {
+    lastGameId = gameId;
+    lastPulse = 0;
+    if (state.phase === 'countdown') showGameIntro(state.game);
+  }
   if (state.game) {
     $('#gameName').textContent = state.game.name.toUpperCase();
     $('#objective').textContent = state.game.objective;
@@ -496,6 +597,18 @@ function showBanner(text) {
   el.classList.remove('show');
   void el.offsetWidth;
   el.classList.add('show');
+}
+
+function showGameIntro(game) {
+  $('#gameIntroName').textContent = `GAME ${game.number} · ${game.name.toUpperCase()}`;
+  $('#gameIntroObjective').textContent = game.objective;
+  $('#gameIntroControls').textContent = `${game.controls} · ZIEHEN ZUM STEUERN`;
+  const intro = $('#gameIntro');
+  intro.classList.remove('show');
+  void intro.offsetWidth;
+  intro.classList.add('show');
+  clearTimeout(gameIntroTimeout);
+  gameIntroTimeout = setTimeout(() => intro.classList.remove('show'), 3_000);
 }
 
 function burstParticles() {
@@ -581,9 +694,15 @@ function drawBackground(time) {
   ctx.fillRect(0, 0, canvasWidth, canvasHeight);
 }
 
-function drawStage(time) {
-  const game = state?.game;
-  const gameState = state?.gameState;
+function drawStage(time, displayState = state) {
+  const game = displayState?.game;
+  const gameState = displayState?.gameState;
+  const gameId = game?.id ?? '';
+  if (canvas.dataset.gameId !== gameId) {
+    canvas.dataset.gameId = gameId;
+    particles = [];
+    shake = 0;
+  }
   const accent = game?.accent ?? (game?.id ? gameAccent(game.id) : '#41e9ff');
   const middle = canvasWidth / 2;
   ctx.save();
@@ -644,7 +763,7 @@ function drawStage(time) {
     const actor = gameState?.actors?.[i];
     const actorX = x0 + middle * (actor?.x ?? 0.5);
     const actorY = (actor?.y ?? 0.5) * canvasHeight;
-    drawActor(actorX, actorY, hue, i, time);
+    drawActor(actorX, actorY, hue, i, time, displayState?.players?.[i]?.avatar);
 
     const score = gameState?.progress?.[i] ?? 0;
     const barX = x0 + 22;
@@ -912,19 +1031,33 @@ function gameAccent(id) {
   return playerColor;
 }
 
-function drawActor(x, y, color, index, time) {
-  const radius = Math.max(10, Math.min(19, canvasWidth * 0.018));
+function drawActor(x, y, color, index, time, avatarId) {
+  const radius = Math.max(16, Math.min(25, canvasWidth * 0.024));
   ctx.save();
   ctx.shadowColor = color;
   ctx.shadowBlur = 20;
-  const gradient = ctx.createRadialGradient(x - radius * .25, y - radius * .3, 1, x, y, radius);
-  gradient.addColorStop(0, '#fff');
-  gradient.addColorStop(.24, color);
-  gradient.addColorStop(1, index ? 'rgba(255,77,196,.06)' : 'rgba(65,233,255,.06)');
-  ctx.fillStyle = gradient;
   ctx.beginPath();
   ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fillStyle = '#090b18';
   ctx.fill();
+  const image = avatarImages.get(avatarId);
+  if (image?.complete && image.naturalWidth) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, y, radius - 1, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.drawImage(image, x - radius, y - radius, radius * 2, radius * 2);
+    ctx.restore();
+  } else {
+    const gradient = ctx.createRadialGradient(x - radius * .25, y - radius * .3, 1, x, y, radius);
+    gradient.addColorStop(0, '#fff');
+    gradient.addColorStop(.24, color);
+    gradient.addColorStop(1, index ? 'rgba(255,77,196,.06)' : 'rgba(65,233,255,.06)');
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(x, y, radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
   ctx.strokeStyle = color;
   ctx.globalAlpha = .5;
   ctx.beginPath();
@@ -941,7 +1074,7 @@ function drawMechanic(time, mechanic, color, middle) {
   ctx.translate(cx, cy);
   ctx.strokeStyle = color;
   ctx.fillStyle = color;
-  ctx.globalAlpha = .48;
+  ctx.globalAlpha = .62;
   ctx.shadowColor = color;
   ctx.shadowBlur = 15;
   ctx.lineWidth = 1.5;
@@ -956,7 +1089,19 @@ function drawMechanic(time, mechanic, color, middle) {
     ctx.moveTo(-radius, 0); ctx.lineTo(radius, 0);
     ctx.moveTo(0, -radius); ctx.lineTo(0, radius);
     ctx.stroke();
-  } else if (['timing', 'rhythm', 'tug'].includes(mechanic)) {
+  } else if (mechanic === 'tug') {
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.moveTo(-Math.min(middle * .3, 110), 0);
+    ctx.lineTo(Math.min(middle * .3, 110), 0);
+    ctx.stroke();
+    ctx.lineWidth = 1.5;
+    for (const x of [-24, 0, 24]) {
+      ctx.beginPath();
+      ctx.arc(x + Math.sin(phase) * 5, 0, 8, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  } else if (['timing', 'rhythm'].includes(mechanic)) {
     const radius = Math.min(canvasHeight * .18, 74);
     ctx.beginPath();
     ctx.arc(0, 0, radius, -Math.PI * .83, Math.PI * .83);
@@ -969,7 +1114,17 @@ function drawMechanic(time, mechanic, color, middle) {
     ctx.beginPath();
     ctx.arc(0, 0, 4, 0, Math.PI * 2);
     ctx.fill();
-  } else if (['dodge', 'survival', 'balance'].includes(mechanic)) {
+  } else if (mechanic === 'balance') {
+    const width = Math.min(middle * .55, 180);
+    ctx.beginPath();
+    ctx.moveTo(-width / 2, 20 + Math.sin(phase) * 8);
+    ctx.lineTo(width / 2, -20 + Math.sin(phase) * 8);
+    ctx.moveTo(-10, 34);
+    ctx.lineTo(10, 34);
+    ctx.lineTo(0, 20);
+    ctx.closePath();
+    ctx.stroke();
+  } else if (['dodge', 'survival'].includes(mechanic)) {
     const radius = Math.min(canvasHeight * .22, 94);
     ctx.setLineDash([3, 7]);
     ctx.beginPath();
@@ -986,7 +1141,14 @@ function drawMechanic(time, mechanic, color, middle) {
       ctx.stroke();
     }
     ctx.restore();
-  } else if (['race', 'tap'].includes(mechanic)) {
+  } else if (mechanic === 'race') {
+    const width = Math.min(middle * .55, 180);
+    ctx.beginPath();
+    ctx.moveTo(-width / 2, -canvasHeight * .22);
+    ctx.lineTo(-width / 2, canvasHeight * .22);
+    ctx.moveTo(width / 2, -canvasHeight * .22);
+    ctx.lineTo(width / 2, canvasHeight * .22);
+    ctx.stroke();
     for (let n = -2; n <= 2; n += 1) {
       const offset = (phase * 16 + n * 24) % 96 - 48;
       ctx.globalAlpha = .2 + (n + 2) * .06;
@@ -994,6 +1156,49 @@ function drawMechanic(time, mechanic, color, middle) {
       ctx.moveTo(-30, offset); ctx.lineTo(30, offset);
       ctx.stroke();
     }
+  } else if (mechanic === 'tap') {
+    for (let n = 0; n < 4; n += 1) {
+      const angle = n * Math.PI / 2 + phase * .2;
+      const x = Math.cos(angle) * 34;
+      const y = Math.sin(angle) * 34;
+      const radius = 5 + (n === Math.floor(phase) % 4 ? 5 : 0);
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  } else if (['memory', 'sequence'].includes(mechanic)) {
+    const active = Math.floor(phase) % 5;
+    ctx.beginPath();
+    for (let n = 0; n < 5; n += 1) {
+      const x = (n - 2) * 25;
+      const y = Math.sin(n * 1.1) * 22;
+      if (n === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+      ctx.globalAlpha = n === active ? .95 : .25;
+      ctx.beginPath();
+      ctx.arc(x, y, n === active ? 7 : 4, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+    }
+  } else if (['strategy', 'choice'].includes(mechanic)) {
+    const cell = 23;
+    for (let x = -cell; x <= cell; x += cell) {
+      for (let y = -cell; y <= cell; y += cell) {
+        ctx.strokeRect(x - 9, y - 9, 18, 18);
+      }
+    }
+  } else if (['combat', 'boxing', 'duel', 'soccer'].includes(mechanic)) {
+    const radius = Math.min(canvasHeight * .15, 60);
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(-radius * .55, -radius * .2);
+    ctx.lineTo(radius * .55, radius * .2);
+    ctx.moveTo(-radius * .55, radius * .2);
+    ctx.lineTo(radius * .55, -radius * .2);
+    ctx.stroke();
   } else {
     const radius = Math.min(canvasHeight * .14, 58);
     ctx.rotate(phase * .24);
@@ -1022,10 +1227,47 @@ function updateParticles() {
   }
 }
 
+function interpolateValue(previous, current, amount) {
+  return Number.isFinite(previous) && Number.isFinite(current)
+    ? previous + (current - previous) * amount
+    : current;
+}
+
+function interpolateArray(previous, current, amount, fields) {
+  if (!Array.isArray(previous) || !Array.isArray(current)) return current;
+  return current.map((item, index) => {
+    const oldItem = previous[index];
+    if (oldItem === undefined || oldItem === null || item === undefined || item === null) return item;
+    if (typeof item === 'number') return interpolateValue(oldItem, item, amount);
+    if (fields.includes('kind') && (oldItem.kind !== item.kind || oldItem.owner !== item.owner)) return item;
+    const result = { ...item };
+    for (const field of fields) result[field] = interpolateValue(oldItem[field], item[field], amount);
+    return result;
+  });
+}
+
+function renderStateAt(time) {
+  if (!previousState || !state?.gameState || state.phase !== 'playing' || previousState.phase !== 'playing' ||
+      previousState.game?.id !== state.game?.id || !previousState.gameState) return state;
+  const amount = Math.max(0, Math.min(1, (time - stateReceivedAt) / snapshotDuration));
+  const previous = previousState.gameState;
+  const current = state.gameState;
+  return {
+    ...state,
+    gameState: {
+      ...current,
+      actors: interpolateArray(previous.actors, current.actors, amount, ['x', 'y']),
+      targets: interpolateArray(previous.targets, current.targets, amount, ['x', 'y']),
+      progress: interpolateArray(previous.progress, current.progress, amount, []),
+      objects: interpolateArray(previous.objects, current.objects, amount, ['kind', 'x', 'y', 'size'])
+    }
+  };
+}
+
 function frame(time) {
   const dt = Math.min(.05, (time - lastFrame) / 1_000 || .016);
   lastFrame = time;
-  drawStage(time);
+  drawStage(time, renderStateAt(time));
   if (pointerPressed || pointerSecondary) sendInput();
   requestAnimationFrame(frame);
 }
@@ -1070,12 +1312,14 @@ canvas.addEventListener('pointerdown', (event) => {
   event.preventDefault();
   canvas.setPointerCapture(event.pointerId);
   if (!activePointers.size && (pointerPressed || pointerSecondary)) releasePointerInput(true);
+  const isSecondary = event.button === 2 || event.shiftKey
+    || (event.pointerType === 'touch' && activePointers.size > 0);
   activePointers.add(event.pointerId);
   updatePointer(event);
   clearTimeout(pointerReleaseTimer);
-  if (event.button === 2 || event.shiftKey) pointerSecondary = true;
-  else if (pointerPressed) pointerSecondary = true;
+  if (isSecondary) pointerSecondary = true;
   else {
+    pointerSecondary = false;
     pointerPressed = true;
     pointerPressedAt = performance.now();
   }
@@ -1083,6 +1327,7 @@ canvas.addEventListener('pointerdown', (event) => {
   sendInput(true);
 });
 canvas.addEventListener('pointermove', (event) => {
+  if (event.pointerType === 'touch') event.preventDefault();
   updatePointer(event);
   if (pointerPressed || pointerSecondary) sendInput();
 });
@@ -1099,6 +1344,7 @@ canvas.addEventListener('pointercancel', (event) => {
 });
 canvas.addEventListener('contextmenu', (event) => event.preventDefault());
 window.addEventListener('keydown', (event) => {
+  if (event.repeat) return;
   if (event.code === 'Space' || event.code === 'Enter') {
     event.preventDefault();
     pointerPressed = true;
@@ -1139,6 +1385,14 @@ if (socket) {
   });
   socket.on('state', (nextState) => {
     const previousLobbyId = lastLobbyId;
+    if (state && state.phase === 'playing' && nextState.phase === 'playing' && state.game?.id === nextState.game?.id) {
+      previousState = state;
+      const interval = nextState.serverTime - state.serverTime;
+      if (Number.isFinite(interval) && interval > 0) snapshotDuration = Math.max(50, Math.min(200, interval));
+      stateReceivedAt = performance.now();
+    } else {
+      previousState = null;
+    }
     state = nextState;
     serverClockOffset = (nextState.serverTime ?? Date.now()) - Date.now();
     if (state.lobbyId !== previousLobbyId) {
@@ -1152,6 +1406,10 @@ if (socket) {
   });
   socket.on('settings:public', (settings) => {
     musicIds = settings.music ?? [];
+    if (settings.latestRequest) {
+      const requestedIndex = musicIds.indexOf(settings.latestRequest);
+      if (requestedIndex >= 0) musicIndex = requestedIndex;
+    }
     $('#musicDock').classList.toggle('is-hidden', musicIds.length === 0);
     if (!musicIds.length) $('#musicFrame').src = 'about:blank';
     else if ($('.music-player').classList.contains('open')) {

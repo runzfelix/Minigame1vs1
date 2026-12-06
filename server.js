@@ -8,7 +8,10 @@ import express from 'express';
 import { createClient } from '@libsql/client';
 import { Server } from 'socket.io';
 import tmi from 'tmi.js';
+import { avatars as avatarOptions } from './public/avatars.js';
 import { games } from './public/games/registry.js';
+import { appendSongRequest, MAX_MUSIC_TRACKS, parseSongRequest } from './public/song-requests.js';
+import { youtubeVideoId } from './public/youtube.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
@@ -17,7 +20,7 @@ const SETTINGS_ENCRYPTION_KEY = process.env.SETTINGS_ENCRYPTION_KEY;
 const TICK_MS = 50;
 const ROUND_LIMIT_MS = 22_000;
 const MAX_PLAYERS = 2;
-const avatars = ['comet', 'pixel', 'nova', 'raven', 'echo', 'glitch', 'viper', 'orbit'];
+const avatars = avatarOptions.map(({ id }) => id);
 
 function shuffleGames() {
   const queue = [...games];
@@ -183,12 +186,18 @@ app.use((req, res, next) => {
 });
 app.use(express.static(path.join(ROOT, 'public'), {
   maxAge: process.env.NODE_ENV === 'production' ? '1h' : 0,
-  etag: true
+  etag: true,
+  setHeaders(res, filePath) {
+    if (/\.(?:html|js|css)$/.test(filePath)) res.setHeader('Cache-Control', 'no-cache');
+  }
 }));
 app.get('/healthz', (_req, res) => res.json({ ok: true, service: 'neon-arena' }));
 app.get('/api/public-settings', async (_req, res) => {
   try {
-    res.json({ music: JSON.parse(await settingGet('youtube_music') ?? '[]') });
+    res.json({
+      music: JSON.parse(await settingGet('youtube_music') ?? '[]'),
+      latestRequest: await settingGet('youtube_music_last_requested') ?? null
+    });
   } catch (error) {
     console.error('Public settings could not be loaded:', error.message);
     res.status(503).json({ error: 'Einstellungen sind derzeit nicht verfügbar.' });
@@ -200,19 +209,6 @@ function constantTimeAdminCheck(token) {
   const actual = Buffer.from(token);
   const expected = Buffer.from(ADMIN_TOKEN);
   return actual.length === expected.length && timingSafeEqual(actual, expected);
-}
-
-function youtubeVideoId(value) {
-  try {
-    const url = new URL(value);
-    if (url.hostname === 'youtu.be') return url.pathname.slice(1).match(/^[\w-]{11}$/)?.[0] ?? null;
-    if (['www.youtube.com', 'youtube.com', 'm.youtube.com'].includes(url.hostname)) {
-      return url.searchParams.get('v')?.match(/^[\w-]{11}$/)?.[0] ?? null;
-    }
-  } catch {
-    return null;
-  }
-  return null;
 }
 
 app.get('/api/admin/settings', async (req, res) => {
@@ -234,7 +230,7 @@ app.put('/api/admin/settings', async (req, res) => {
   const channel = typeof req.body?.channel === 'string' ? req.body.channel.trim().replace(/^#/, '') : twitchSettings.channel;
   const oauthInput = typeof req.body?.oauth === 'string' ? req.body.oauth.trim() : '';
   const musicInput = Array.isArray(req.body?.music) ? req.body.music : [];
-  const music = [...new Set(musicInput.map((link) => typeof link === 'string' ? youtubeVideoId(link) : null).filter(Boolean))].slice(0, 30);
+  const music = [...new Set(musicInput.map((link) => typeof link === 'string' ? youtubeVideoId(link) : null).filter(Boolean))].slice(0, MAX_MUSIC_TRACKS);
   if (channel && !/^[a-zA-Z0-9_]{1,25}$/.test(channel)) {
     return res.status(400).json({ error: 'Der Twitch-Kanalname ist ungültig.' });
   }
@@ -288,6 +284,8 @@ function makeLobby({ botQueued = false } = {}) {
 let lobby = makeLobby();
 const socketPlayers = new Map();
 const inputState = new Map();
+const songRequestCooldowns = new Map();
+let songRequestQueue = Promise.resolve();
 let twitchClient = null;
 let lastTwitchPostAt = 0;
 let lastBroadcastAt = 0;
@@ -330,6 +328,25 @@ function broadcastState() {
 
 function twitchReady() {
   return twitchClient && twitchSettings.channel && twitchSettings.oauth;
+}
+
+async function storeSongRequest(id) {
+  const currentMusic = JSON.parse(await settingGet('youtube_music') ?? '[]');
+  if (!Array.isArray(currentMusic)) throw new Error('Die gespeicherte Musikliste ist ungültig.');
+  const result = appendSongRequest(currentMusic, id);
+  if (!result.added) return result;
+  await settingSet('youtube_music', JSON.stringify(result.music));
+  await settingSet('youtube_music_last_requested', id);
+  io.emit('settings:public', { music: result.music, latestRequest: id });
+  return result;
+}
+
+async function sayTwitch(channel, message) {
+  try {
+    await twitchClient?.say(channel, message);
+  } catch (error) {
+    console.error('Twitch chat reply failed:', error.message);
+  }
 }
 
 async function postLobbyLink(reason = 'Spiele mit!') {
@@ -521,16 +538,19 @@ io.on('connection', (socket) => {
     if (!player || player.isBot || lobby.phase !== 'playing') return;
     const current = inputState.get(socket.id);
     if (!current) return;
-    if (Date.now() - current.updatedAt < 24) return;
     const x = Number(payload?.x);
     const y = Number(payload?.y);
     if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const primary = Boolean(payload?.primary);
+    const secondary = Boolean(payload?.secondary);
+    const now = Date.now();
+    if (now - current.updatedAt < 24 && primary === current.primary && secondary === current.secondary) return;
     inputState.set(socket.id, {
       x: Math.max(0, Math.min(1, x)),
       y: Math.max(0, Math.min(1, y)),
-      primary: Boolean(payload?.primary),
-      secondary: Boolean(payload?.secondary),
-      updatedAt: Date.now()
+      primary,
+      secondary,
+      updatedAt: now
     });
   });
 
@@ -644,8 +664,39 @@ async function startTwitch() {
     identity: { username: twitchSettings.channel, password: twitchSettings.oauth },
     channels: [twitchSettings.channel]
   });
-  twitchClient.on('message', async (_channel, _tags, message, self) => {
-    if (self || message.trim().toLowerCase() !== '!bot') return;
+  twitchClient.on('message', async (channel, tags, message, self) => {
+    if (self) return;
+    const request = parseSongRequest(message);
+    if (request) {
+      const username = tags?.username?.toLowerCase() ?? 'spieler';
+      const now = Date.now();
+      for (const [user, lastRequestAt] of songRequestCooldowns) {
+        if (now - lastRequestAt >= 60_000) songRequestCooldowns.delete(user);
+      }
+      const lastRequestAt = songRequestCooldowns.get(username) ?? 0;
+      if (now - lastRequestAt < 10_000) {
+        await sayTwitch(channel, `@${username}, bitte warte kurz vor deiner nächsten Song-Anfrage.`);
+        return;
+      }
+      songRequestCooldowns.set(username, now);
+      if (!request.id) {
+        await sayTwitch(channel, `@${username}, nutze !sr gefolgt von einem gültigen YouTube-Video-Link.`);
+        return;
+      }
+      songRequestQueue = songRequestQueue.then(async () => {
+        const result = await storeSongRequest(request.id);
+        const messageText = result.added
+          ? `🎵 @${username}, dein Song wurde zur Arena-Playlist hinzugefügt.`
+          : `🎵 @${username}, dieser Song ist bereits in der Playlist.`;
+        await sayTwitch(channel, messageText);
+      }).catch(async (error) => {
+        console.error('Twitch song request could not be saved:', error.message);
+        await sayTwitch(channel, `@${username}, der Song-Request konnte gerade nicht gespeichert werden.`);
+      });
+      await songRequestQueue;
+      return;
+    }
+    if (message.trim().toLowerCase() !== '!bot') return;
     lobby.botQueued = true;
     if (lobby.phase === 'lobby' && lobby.players.length === 1) insertBot();
     else {

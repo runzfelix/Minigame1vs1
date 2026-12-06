@@ -8,7 +8,7 @@
     <title>NEON ARENA — Arcade Duel</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Orbitron:wght@400;500;600;700&family=Rajdhani:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="/styles.css">
     <script src="/socket.io/socket.io.js" defer></script>
     <script type="module" src="/app.js"></script>
@@ -25,10 +25,29 @@
         <div class="topbar-right">
           <span class="connection"><i id="connectionDot"></i><span id="connectionText">VERBINDE…</span></span>
           <button id="soundButton" class="icon-button" aria-label="Sound umschalten" title="Sound umschalten">♫</button>
+          <button id="appearanceButton" class="icon-button appearance-button" type="button" aria-label="Design und Schrift anpassen" aria-expanded="false" title="Design und Schrift anpassen">Aa</button>
           <button id="adminButton" class="icon-button" aria-label="Admin-Menü öffnen" title="Admin-Menü öffnen">⚙</button>
           <button id="liveButton" class="live-button" type="button"><span class="live-dot"></span><span id="liveLabel">LIVE GEHEN</span></button>
         </div>
       </header>
+      <aside id="appearancePanel" class="appearance-panel is-hidden" aria-label="Design und Schrift anpassen">
+        <div class="appearance-heading"><strong>DEIN ARENA-LOOK</strong><button id="appearanceClose" class="icon-button" type="button" aria-label="Schließen">×</button></div>
+        <label for="themeSelect">FARBTHEMA
+          <select id="themeSelect">
+            <option value="neon">Neon classic</option>
+            <option value="aurora">Aurora</option>
+            <option value="ember">Solar flare</option>
+          </select>
+        </label>
+        <label for="fontSelect">SCHRIFT
+          <select id="fontSelect">
+            <option value="space">Space Grotesk</option>
+            <option value="rajdhani">Rajdhani</option>
+            <option value="orbitron">Orbitron</option>
+          </select>
+        </label>
+        <p>Wird nur auf diesem Gerät gespeichert.</p>
+      </aside>
 
       <section id="arena" class="arena">
         <div class="arena-heading">
@@ -42,9 +61,15 @@
         </div>
         <div class="stage-wrap">
           <canvas id="gameCanvas" aria-label="Neon-Arena-Spielbereich"></canvas>
+          <div id="gameIntro" class="game-intro" aria-live="polite">
+            <span>NEUES MINIGAME</span>
+            <strong id="gameIntroName"></strong>
+            <p id="gameIntroObjective"></p>
+            <small id="gameIntroControls"></small>
+          </div>
           <div id="countdown" class="countdown" aria-live="assertive"></div>
           <div id="roundBanner" class="round-banner" aria-live="polite"></div>
-          <div id="actionHint" class="action-hint">TIPPE &amp; ZIEHE IN DEINER ARENA</div>
+          <div id="actionHint" class="action-hint">ZIEHE ZUM STEUERN · TIPPE FÜR AKTION</div>
         </div>
         <div class="arena-footer">
           <div class="player-status"><i class="status-pip pip-left"></i><span id="leftStatus">SLOT FREI</span></div>
@@ -61,10 +86,29 @@
             <h1>ENTER THE<br><em>NEON ARENA</em></h1>
             <p>50 Duelle. Ein Champion. Bist du bereit?</p>
           </div>
+          <div class="join-appearance" aria-label="Design und Schrift auswählen">
+            <label for="startThemeSelect">FARBTHEMA
+              <select id="startThemeSelect">
+                <option value="neon">Neon classic</option>
+                <option value="aurora">Aurora</option>
+                <option value="ember">Solar flare</option>
+              </select>
+            </label>
+            <label for="startFontSelect">SCHRIFT
+              <select id="startFontSelect">
+                <option value="space">Space Grotesk</option>
+                <option value="rajdhani">Rajdhani</option>
+                <option value="orbitron">Orbitron</option>
+              </select>
+            </label>
+          </div>
           <form id="joinForm" autocomplete="off">
             <label class="field-label" for="playerName">DEIN CALLSIGN</label>
             <input id="playerName" name="name" maxlength="18" minlength="2" placeholder="z. B. PixelPilot" required>
-            <div class="avatar-label"><span class="field-label">WÄHLE DEINEN AVATAR</span><span id="avatarName">COMET</span></div>
+            <div class="avatar-showcase">
+              <span id="avatarPreview" class="avatar-preview">✦</span>
+              <div><span class="field-label">DEIN AVATAR</span><strong id="avatarName">COMET</strong><small>WÄHLE DEINEN FIGHTER</small></div>
+            </div>
             <div id="avatarPicker" class="avatar-picker" role="radiogroup" aria-label="Avatar auswählen"></div>
             <button id="joinButton" class="primary-button" type="submit"><span>LOBBY BEITRETEN</span><b>↗</b></button>
             <button id="previewButton" class="secondary-button" type="button">🤖 GEGEN KI SPIELEN</button>
@@ -107,8 +151,8 @@
       <aside id="musicDock" class="music-dock is-hidden">
         <button id="musicToggle" type="button" aria-label="Musikplayer öffnen">♫ MUSIC</button>
         <div class="music-player">
-          <iframe id="musicFrame" title="YouTube-Musikplayer" allow="autoplay; encrypted-media; picture-in-picture" referrerpolicy="strict-origin-when-cross-origin"></iframe>
-          <p class="music-help">Auf dem iPad im Player auf ▶ tippen, falls Autoplay blockiert wird.</p>
+          <iframe id="musicFrame" title="YouTube-Musikplayer" allow="autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>
+          <p class="music-help">Auf dem iPad im Player auf ▶ tippen, wenn Autoplay blockiert wird. Manche Videos erlauben keine Einbettung.</p>
           <a id="openMusicTrack" target="_blank" rel="noopener noreferrer">TRACK IN YOUTUBE ÖFFNEN ↗</a>
           <button id="nextTrack" type="button">NEXT TRACK ↗</button>
         </div>
