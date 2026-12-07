@@ -289,6 +289,19 @@ Für die Umgebungsvarianten alternativ bei Render:
 Diese Umgebungsvarianten sind nur nötig, wenn Twitch nicht über das
 Admin-Menü eingerichtet wird.
 
+Für die direkte Twitch-Übertragung im Neon Studio:
+1. `/studio.html` öffnen und das Admin-Token eingeben.
+2. Den Twitch-Stream-Key aus dem Twitch Creator Dashboard im Studio speichern.
+   Der Key ist nicht derselbe wie der Chat-OAuth-Token. Er wird verschlüsselt
+   in Turso gespeichert und nicht an den Browser zurückgegeben.
+3. Bildschirmfreigabe, Mikrofon und gewünschte Musikquelle aktivieren und
+   anschließend im Studio auf "LIVE GEHEN" klicken.
+
+Den Stream-Key niemals in GitHub, Quellcode, Screenshots oder Chats teilen.
+Render Native Runtime stellt FFmpeg bereit; auf anderen Hosts muss FFmpeg
+installiert und über `FFMPEG_PATH` erreichbar sein. Eine langsamere Instanz
+oder Netzwerkverbindung kann die Live-Qualität begrenzen.
+
 
 10. MUSIK EINRICHTEN
 --------------------

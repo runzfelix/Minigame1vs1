@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import path from 'node:path';
@@ -17,9 +18,12 @@ const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN;
 const SETTINGS_ENCRYPTION_KEY = process.env.SETTINGS_ENCRYPTION_KEY;
+const FFMPEG_PATH = process.env.FFMPEG_PATH?.trim() || 'ffmpeg';
 const TICK_MS = 50;
 const ROUND_LIMIT_MS = 22_000;
 const MAX_PLAYERS = 2;
+const MAX_BROADCAST_CHUNK_BYTES = 1_500_000;
+const BROADCAST_IDLE_TIMEOUT_MS = 20_000;
 const avatars = avatarOptions.map(({ id }) => id);
 
 function shuffleGames() {
@@ -77,6 +81,10 @@ async function settingSet(key, value) {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
     args: [key, value]
   });
+}
+
+async function settingDelete(key) {
+  await client.execute({ sql: 'DELETE FROM app_settings WHERE key = ?', args: [key] });
 }
 
 function encryptSecret(value) {
@@ -181,7 +189,10 @@ app.use(express.json({ limit: '16kb' }));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=()');
+  const isStudioPage = /^\/studio(?:\.html)?\/?$/.test(req.path);
+  res.setHeader('Permissions-Policy', isStudioPage
+    ? 'camera=(), microphone=(self), display-capture=(self)'
+    : 'camera=(), microphone=()');
   next();
 });
 app.use(express.static(path.join(ROOT, 'public'), {
@@ -257,9 +268,10 @@ app.put('/api/admin/settings', async (req, res) => {
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
   serveClient: true,
-  maxHttpBufferSize: 16_384,
+  maxHttpBufferSize: 2_000_000,
   pingInterval: 25_000,
-  pingTimeout: 20_000
+  pingTimeout: 20_000,
+  perMessageDeflate: false
 });
 
 function makeLobby({ botQueued = false } = {}) {
@@ -282,6 +294,9 @@ function makeLobby({ botQueued = false } = {}) {
 }
 
 let lobby = makeLobby();
+let activeBroadcast = null;
+let broadcastStartPending = false;
+let streamSettingsUpdatePending = false;
 const socketPlayers = new Map();
 const inputState = new Map();
 const songRequestCooldowns = new Map();
@@ -290,6 +305,173 @@ let twitchClient = null;
 let lastTwitchPostAt = 0;
 let lastBroadcastAt = 0;
 let timer = null;
+
+function isValidTwitchStreamKey(value) {
+  return typeof value === 'string' && /^[\w-]{8,256}$/.test(value);
+}
+
+async function getTwitchStreamKey() {
+  const savedKey = await settingGet('twitch_stream_key');
+  const streamKey = savedKey ? decryptSecret(savedKey) : process.env.TWITCH_STREAM_KEY?.trim() ?? '';
+  if (!streamKey) return '';
+  if (!isValidTwitchStreamKey(streamKey)) throw new Error('Der Twitch-Stream-Key hat ein ungültiges Format.');
+  return streamKey;
+}
+
+app.get('/api/admin/stream-settings', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!constantTimeAdminCheck(req.get('x-admin-token'))) return res.status(401).json({ error: 'Admin-Token ungültig.' });
+  try {
+    const savedKey = await settingGet('twitch_stream_key');
+    res.json({
+      streamKeyConfigured: Boolean(savedKey || isValidTwitchStreamKey(process.env.TWITCH_STREAM_KEY?.trim() ?? '')),
+      live: Boolean(activeBroadcast || broadcastStartPending)
+    });
+  } catch (error) {
+    console.error('Twitch stream settings could not be loaded:', error.message);
+    res.status(503).json({ error: 'Stream-Einstellungen sind derzeit nicht verfügbar.' });
+  }
+});
+
+app.put('/api/admin/stream-settings', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!constantTimeAdminCheck(req.get('x-admin-token'))) return res.status(401).json({ error: 'Admin-Token ungültig.' });
+  if (activeBroadcast || broadcastStartPending || streamSettingsUpdatePending) {
+    return res.status(409).json({ error: 'Beende zuerst die Live-Übertragung, bevor du den Stream-Key änderst.' });
+  }
+  const streamKey = typeof req.body?.streamKey === 'string' ? req.body.streamKey.trim() : '';
+  if (!isValidTwitchStreamKey(streamKey)) {
+    return res.status(400).json({ error: 'Der Twitch-Stream-Key hat ein ungültiges Format.' });
+  }
+  streamSettingsUpdatePending = true;
+  try {
+    await settingSet('twitch_stream_key', encryptSecret(streamKey));
+  } catch (error) {
+    console.error('Twitch stream key could not be saved:', error.message);
+    return res.status(503).json({ error: error.message });
+  } finally {
+    streamSettingsUpdatePending = false;
+  }
+  res.json({ ok: true, streamKeyConfigured: true });
+});
+
+app.delete('/api/admin/stream-settings', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!constantTimeAdminCheck(req.get('x-admin-token'))) return res.status(401).json({ error: 'Admin-Token ungültig.' });
+  if (activeBroadcast || broadcastStartPending || streamSettingsUpdatePending) {
+    return res.status(409).json({ error: 'Beende zuerst die Live-Übertragung, bevor du den Stream-Key entfernst.' });
+  }
+  streamSettingsUpdatePending = true;
+  try {
+    await settingDelete('twitch_stream_key');
+  } catch (error) {
+    console.error('Twitch stream key could not be removed:', error.message);
+    return res.status(503).json({ error: 'Der gespeicherte Stream-Key konnte nicht entfernt werden.' });
+  } finally {
+    streamSettingsUpdatePending = false;
+  }
+  res.json({ ok: true, streamKeyConfigured: isValidTwitchStreamKey(process.env.TWITCH_STREAM_KEY?.trim() ?? '') });
+});
+
+function resetBroadcastIdleTimeout(broadcast) {
+  clearTimeout(broadcast.idleTimer);
+  broadcast.idleTimer = setTimeout(() => {
+    if (activeBroadcast !== broadcast) return;
+    broadcast.socket.emit('broadcast:ended', { error: true, message: 'Seit 20 Sekunden kommen keine Mediendaten an.' });
+    stopBroadcast(broadcast);
+  }, BROADCAST_IDLE_TIMEOUT_MS);
+  broadcast.idleTimer.unref();
+}
+
+function stopBroadcast(broadcast) {
+  if (!broadcast || broadcast.stopping) return;
+  broadcast.stopping = true;
+  clearTimeout(broadcast.idleTimer);
+  if (broadcast.child.stdin.writable) broadcast.child.stdin.end();
+  broadcast.forceStopTimer = setTimeout(() => {
+    if (broadcast.child.exitCode === null && broadcast.child.signalCode === null) {
+      broadcast.child.kill('SIGTERM');
+    }
+  }, 8_000);
+  broadcast.forceStopTimer.unref();
+}
+
+function launchBroadcast(socket, streamKey, reply) {
+  const outputUrl = `rtmps://live.twitch.tv:443/app/${streamKey}`;
+  const args = [
+    '-hide_banner', '-loglevel', 'error',
+    '-f', 'webm', '-i', 'pipe:0',
+    '-vf', 'scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2',
+    '-r', '30',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
+    '-pix_fmt', 'yuv420p', '-g', '60',
+    '-b:v', '4500k', '-maxrate', '5000k', '-bufsize', '9000k',
+    '-c:a', 'aac', '-b:a', '160k', '-ar', '48000',
+    '-f', 'flv', outputUrl
+  ];
+  const child = spawn(FFMPEG_PATH, args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+  const broadcast = {
+    socket,
+    child,
+    stopping: false,
+    diagnostics: '',
+    idleTimer: null,
+    forceStopTimer: null
+  };
+  activeBroadcast = broadcast;
+  let replied = false;
+  const acknowledge = (result) => {
+    if (replied) return;
+    replied = true;
+    reply(result);
+  };
+
+  child.stderr.on('data', (chunk) => {
+    const safeText = chunk.toString('utf8')
+      .replaceAll(streamKey, '[STREAM_KEY]')
+      .replaceAll(outputUrl, '[TWITCH_INGEST]');
+    broadcast.diagnostics = `${broadcast.diagnostics}${safeText}`.slice(-2_000);
+  });
+  child.stdin.on('error', (error) => {
+    if (error.code !== 'EPIPE') console.error('FFmpeg input failed:', error.code ?? 'unknown error');
+    if (activeBroadcast === broadcast) {
+      socket.emit('broadcast:ended', { error: true, message: 'Der Encoder hat die Mediendaten nicht mehr angenommen.' });
+      stopBroadcast(broadcast);
+    }
+  });
+  child.once('spawn', () => {
+    resetBroadcastIdleTimeout(broadcast);
+    acknowledge({ ok: true });
+  });
+  child.once('error', (error) => {
+    console.error('FFmpeg process could not start:', error.code ?? 'unknown error');
+    if (activeBroadcast === broadcast) activeBroadcast = null;
+    clearTimeout(broadcast.idleTimer);
+    clearTimeout(broadcast.forceStopTimer);
+    const message = error.code === 'ENOENT'
+      ? 'FFmpeg ist auf dem Server nicht installiert.'
+      : 'Der Streaming-Encoder konnte nicht gestartet werden.';
+    acknowledge({ ok: false, error: message });
+    broadcast.stopReply?.({ ok: false, error: message });
+    broadcast.stopReply = null;
+  });
+  child.once('exit', (code) => {
+    clearTimeout(broadcast.idleTimer);
+    clearTimeout(broadcast.forceStopTimer);
+    broadcast.stopReply?.({ ok: true, live: false });
+    broadcast.stopReply = null;
+    if (activeBroadcast !== broadcast) return;
+    activeBroadcast = null;
+    if (!broadcast.stopping) {
+      const diagnostics = broadcast.diagnostics.trim();
+      if (diagnostics) console.error('FFmpeg broadcast failed:', diagnostics);
+      socket.emit('broadcast:ended', { error: true, message: 'Die Twitch-Verbindung wurde beendet. Prüfe Stream-Key und Server-Logs.' });
+    } else socket.emit('broadcast:ended', { error: false, message: 'Live-Übertragung beendet.' });
+    if (code !== 0 && !broadcast.stopping && !broadcast.diagnostics.trim()) {
+      console.error('FFmpeg broadcast exited without diagnostic output.');
+    }
+  });
+}
 
 function cleanName(value) {
   if (typeof value !== 'string') return '';
@@ -575,7 +757,69 @@ io.on('connection', (socket) => {
     reply({ ok: true, live: lobby.live });
   });
 
+  socket.on('broadcast:start', async (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    if (!checkAdmin(socket, payload?.token)) return reply({ ok: false, error: 'Admin-Token ungültig.' });
+    if (activeBroadcast || broadcastStartPending || streamSettingsUpdatePending) {
+      return reply({ ok: false, error: 'Es läuft bereits eine Live-Übertragung oder Stream-Einstellungen werden geändert.' });
+    }
+    broadcastStartPending = true;
+    try {
+      const streamKey = await getTwitchStreamKey();
+      if (!streamKey) return reply({ ok: false, error: 'Bitte hinterlege zuerst den Twitch-Stream-Key im Studio.' });
+      if (!socket.connected) return;
+      launchBroadcast(socket, streamKey, reply);
+    } catch (error) {
+      console.error('Twitch stream could not be started:', error.message);
+      reply({ ok: false, error: 'Stream-Einstellungen konnten nicht sicher geladen werden.' });
+    } finally {
+      broadcastStartPending = false;
+    }
+  });
+
+  socket.on('broadcast:chunk', (chunk, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    const broadcast = activeBroadcast;
+    if (!broadcast || broadcast.socket.id !== socket.id || broadcast.stopping) {
+      return reply({ ok: false, error: 'Es ist keine aktive Live-Übertragung vorhanden.' });
+    }
+    let data;
+    if (Buffer.isBuffer(chunk)) data = chunk;
+    else if (chunk instanceof ArrayBuffer) data = Buffer.from(chunk);
+    else if (ArrayBuffer.isView(chunk)) data = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    else return reply({ ok: false, error: 'Ungültiges Medienpaket.' });
+    if (data.length === 0 || data.length > MAX_BROADCAST_CHUNK_BYTES) {
+      return reply({ ok: false, error: 'Das Medienpaket überschreitet die erlaubte Größe.' });
+    }
+    try {
+      broadcast.child.stdin.write(data, (error) => {
+        if (error) {
+          reply({ ok: false, error: 'Der Streaming-Encoder hat das Medienpaket abgelehnt.' });
+          if (activeBroadcast === broadcast) stopBroadcast(broadcast);
+          return;
+        }
+        resetBroadcastIdleTimeout(broadcast);
+        reply({ ok: true });
+      });
+    } catch {
+      reply({ ok: false, error: 'Der Streaming-Encoder ist nicht mehr verfügbar.' });
+      stopBroadcast(broadcast);
+    }
+  });
+
+  socket.on('broadcast:stop', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    if (!checkAdmin(socket, payload?.token)) return reply({ ok: false, error: 'Admin-Token ungültig.' });
+    if (!activeBroadcast) return reply({ ok: true, live: false });
+    if (activeBroadcast.socket.id !== socket.id) {
+      return reply({ ok: false, error: 'Nur die startende Studio-Verbindung kann den Stream beenden.' });
+    }
+    activeBroadcast.stopReply = reply;
+    stopBroadcast(activeBroadcast);
+  });
+
   socket.on('disconnect', () => {
+    if (activeBroadcast?.socket.id === socket.id) stopBroadcast(activeBroadcast);
     const player = socketPlayers.get(socket.id);
     socketPlayers.delete(socket.id);
     inputState.delete(socket.id);
@@ -737,6 +981,10 @@ httpServer.listen(PORT, () => {
 
 function shutdown() {
   clearInterval(timer);
+  if (activeBroadcast) {
+    stopBroadcast(activeBroadcast);
+    activeBroadcast.child.kill('SIGTERM');
+  }
   void twitchClient?.disconnect();
   httpServer.close(() => {
     void client.close().then(() => process.exit(0));

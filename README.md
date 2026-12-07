@@ -39,6 +39,14 @@ Im Admin-Menü einen Twitch-Kanal und ein OAuth-Token im Format `oauth:…` eint
 
 YouTube-Video-Links (watch, youtu.be, Shorts, Live oder Embed) können als Musikrotation gespeichert werden. Zuschauer können im Twitch-Chat mit `!sr <YouTube-Link>` einen Titel anfragen. Gültige Titel werden direkt zur Playlist hinzugefügt; doppelte Titel werden nicht erneut eingetragen, pro Nutzer gilt ein Cooldown von 10 Sekunden. Ist der Player im Stream-Browser bereits geöffnet, wechselt er zum angefragten Titel. Zum Start muss der Player einmal geöffnet werden, da Browser Audio-Autoplay ohne Nutzerinteraktion blockieren. Auf dem iPad bei Bedarf im YouTube-Player auf ▶ tippen. Nur Inhalte mit passenden Streaming-Rechten verwenden.
 
+## Neon Studio
+
+Das browserbasierte Studio ist unter `/studio.html` verfügbar. Es bietet Pausen- und Bildschirm-Szenen, Bildschirmfreigabe, Mikrofon-/Bildschirmton-Mix, lokale Musikdateien, lokale WebM-Aufnahmen und direkte Twitch-Ausgabe mit 720p/30-FPS-Encoding. Der Browser sendet den Szenenmix an den App-Server; FFmpeg codiert ihn für Twitch um. Der Server benötigt FFmpeg (`FFMPEG_PATH`, falls nicht unter `ffmpeg` auf PATH).
+
+Zum Livegehen im Studio das `ADMIN_TOKEN` und den Twitch-Stream-Key eingeben. Der Stream-Key wird mit `SETTINGS_ENCRYPTION_KEY` verschlüsselt in der Datenbank gespeichert, nie an den Browser zurückgegeben und kann auch serverseitig über `TWITCH_STREAM_KEY` gesetzt werden. Der Twitch-OAuth-Token für Chat ist davon getrennt. Bildschirm- und Mikrofonzugriff brauchen HTTPS (oder `localhost`) und die jeweilige Browserfreigabe. Bildschirmton hängt davon ab, ob der Browser ihn im Freigabedialog anbietet und du ihn auswählst.
+
+Render Native Runtime enthält FFmpeg. In einem Codespace kann es mit `sudo apt-get update && sudo apt-get install -y ffmpeg` installiert werden; bei anderen Hosts muss FFmpeg ebenfalls separat verfügbar sein. Die erreichbare Qualität hängt zusätzlich von Browser, Netzwerk und verfügbarer Server-CPU ab.
+
 ## Entwicklung / Tests
 
 ```sh
